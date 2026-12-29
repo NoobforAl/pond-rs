@@ -20,6 +20,7 @@ impl SmolSpawner {
     /// Creates a spawner for the smol global executor.
     ///
     /// Executor worker threads start lazily on first use.
+    #[must_use]
     pub fn new() -> Self {
         Self
     }

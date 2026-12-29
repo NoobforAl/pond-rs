@@ -1,4 +1,4 @@
-#![allow(missing_docs)]
+#![allow(missing_docs, clippy::cast_precision_loss)]
 #![cfg(feature = "runtime-tokio")]
 //! Heap *profiling* harness (not an assertion test).
 //!
@@ -36,7 +36,7 @@ fn profile_submit_await_workload() {
     rt.block_on(async {
         let pool = Pool::builder().max_concurrency(8).build();
         let handles: Vec<_> = (0..TASKS)
-            .map(|i| pool.submit(move || async move { i.wrapping_mul(2654435761) }))
+            .map(|i| pool.submit(move || async move { i.wrapping_mul(2_654_435_761) }))
             .collect();
         for h in handles {
             let _ = h.await;

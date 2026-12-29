@@ -15,17 +15,22 @@ pub enum Error {
     Canceled,
     /// The task panicked. The captured panic message is included when available.
     Panicked(String),
+    /// The task ran past the limit given to
+    /// [`submit_with_timeout`](crate::Pool::submit_with_timeout) and was dropped.
+    TimedOut,
     /// The owning task group was stopped, so the task will not run.
     GroupStopped,
 }
 
 impl Error {
     /// Returns `true` if this error represents a panic in user code.
+    #[must_use]
     pub fn is_panic(&self) -> bool {
         matches!(self, Error::Panicked(_))
     }
 
     /// Returns `true` if this error represents a cancellation.
+    #[must_use]
     pub fn is_canceled(&self) -> bool {
         matches!(self, Error::Canceled)
     }
@@ -38,6 +43,7 @@ impl fmt::Display for Error {
             Error::PoolStopped => write!(f, "pool stopped"),
             Error::Canceled => write!(f, "task canceled"),
             Error::Panicked(msg) => write!(f, "task panicked: {msg}"),
+            Error::TimedOut => write!(f, "task timed out"),
             Error::GroupStopped => write!(f, "task group stopped"),
         }
     }
@@ -51,7 +57,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Extracts a human-readable message from a captured panic payload.
 ///
 /// Shared by the async and blocking pools' panic-recovery paths.
-pub(crate) fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
     } else if let Some(s) = payload.downcast_ref::<String>() {
@@ -70,6 +76,7 @@ mod tests {
         assert_eq!(Error::QueueFull.to_string(), "queue is full");
         assert_eq!(Error::PoolStopped.to_string(), "pool stopped");
         assert_eq!(Error::Canceled.to_string(), "task canceled");
+        assert_eq!(Error::TimedOut.to_string(), "task timed out");
         assert_eq!(Error::GroupStopped.to_string(), "task group stopped");
         assert_eq!(
             Error::Panicked("boom".into()).to_string(),

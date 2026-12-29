@@ -10,7 +10,7 @@ use super::Spawner;
 /// Construct one from the runtime that is currently running with
 /// [`TokioSpawner::current`], or from an explicit handle with
 /// [`TokioSpawner::from_handle`].
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct TokioSpawner {
     handle: Handle,
 }
@@ -21,6 +21,7 @@ impl TokioSpawner {
     /// # Panics
     ///
     /// Panics if called outside the context of a Tokio runtime.
+    #[must_use]
     pub fn current() -> Self {
         Self {
             handle: Handle::current(),
@@ -28,6 +29,7 @@ impl TokioSpawner {
     }
 
     /// Builds a spawner from an explicit Tokio runtime handle.
+    #[must_use]
     pub fn from_handle(handle: Handle) -> Self {
         Self { handle }
     }

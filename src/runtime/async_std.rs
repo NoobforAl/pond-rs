@@ -17,6 +17,7 @@ pub struct AsyncStdSpawner;
 
 impl AsyncStdSpawner {
     /// Creates a spawner for the `async-std` runtime.
+    #[must_use]
     pub fn new() -> Self {
         Self
     }

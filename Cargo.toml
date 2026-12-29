@@ -1,19 +1,18 @@
 [package]
-name = "pond-rs"
+name = "pond-pool"
 version = "0.1.0"
 edition = "2021"
-# Covers the default features. `runtime-smol` and `runtime-async-std` pull in
-# crates that need Rust 1.85; see CONTRIBUTING.md.
-rust-version = "1.75"
+# Covers every feature; see CONTRIBUTING.md.
+rust-version = "1.85"
 description = "An idiomatic, runtime-agnostic async + blocking worker pool for Rust."
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/NoobforAl/pond-rs"
 homepage = "https://github.com/NoobforAl/pond-rs"
-documentation = "https://docs.rs/pond-rs"
+documentation = "https://docs.rs/pond-pool"
 keywords = ["pool", "worker", "concurrency", "async", "tokio"]
 categories = ["concurrency", "asynchronous"]
-exclude = [".github/", "codecov.yml", "deny.toml"]
+exclude = [".github/", "codecov.yml", "deny.toml", "typos.toml", "rustfmt.toml"]
 
 [lib]
 name = "pond"
@@ -73,7 +72,7 @@ proptest = "1"
 # build. Nothing in `src/` may reference it — `cargo tree -e normal` must show
 # no rusqlite. `bundled` is deliberate over a system SQLite so the tests need no
 # preinstalled library on any platform.
-rusqlite = { version = "0.41.1", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 # Tokio-only examples (they build the async pool via `Pool::builder()` and run on
 # `#[tokio::main]`), so they are only compiled when the default tokio runtime is
@@ -170,13 +169,32 @@ lto = "thin"
 codegen-units = 1
 
 [package.metadata.docs.rs]
-features = ["runtime-tokio", "blocking"]
+all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
+missing_debug_implementations = "warn"
 unreachable_pub = "warn"
+unused_qualifications = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.rustdoc]
+broken_intra_doc_links = "warn"
+private_intra_doc_links = "warn"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Stricter lints from outside those groups. `unwrap_used` is on for the library
+# only; see `src/lib.rs`.
+dbg_macro = "warn"
+redundant_clone = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+# Pedantic lints that cost more than they catch here:
+# test helpers and items read best next to where they are used.
+items_after_statements = "allow"
+# `pool::Pool` and friends are re-exported from the crate root.
+module_name_repetitions = "allow"

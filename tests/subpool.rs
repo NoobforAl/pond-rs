@@ -94,7 +94,7 @@ async fn subpool_panic_is_recovered() {
     let sub = parent.subpool(1);
     let h = sub.submit(|| async { panic!("subpool boom") });
     match h.await {
-        Err(pond::Error::Panicked(msg)) => assert!(msg.contains("subpool boom")),
+        Err(Error::Panicked(msg)) => assert!(msg.contains("subpool boom")),
         other => panic!("expected Panicked, got {other:?}"),
     }
     // Subpool stays healthy.
@@ -131,7 +131,7 @@ async fn subpool_cancel_abandons_queued_tasks() {
 
     assert_eq!(running.await.unwrap(), "done");
     for h in queued {
-        assert_eq!(h.await, Err(pond::Error::Canceled));
+        assert_eq!(h.await, Err(Error::Canceled));
     }
     // Parent is unaffected.
     assert_eq!(parent.submit(|| async { 3 }).await.unwrap(), 3);
@@ -220,7 +220,7 @@ async fn subpool_builder_bounded_queue_rejects_when_full() {
 
     let _queued = sub.submit(|| async {}); // fills the 1-slot queue
     let rejected = sub.submit(|| async { 9 });
-    assert_eq!(rejected.await, Err(pond::Error::QueueFull));
+    assert_eq!(rejected.await, Err(Error::QueueFull));
 
     gate.notify_waiters();
 }
@@ -239,7 +239,7 @@ async fn subpool_builder_external_cancel_token() {
     // Cancelling the external token stops the subpool.
     token.cancel();
     assert!(sub.is_stopped());
-    assert_eq!(sub.submit(|| async { 1 }).await, Err(pond::Error::Canceled));
+    assert_eq!(sub.submit(|| async { 1 }).await, Err(Error::Canceled));
     // Parent unaffected.
     assert_eq!(parent.submit(|| async { 5 }).await.unwrap(), 5);
 }

@@ -1,4 +1,4 @@
-# Makefile for pond-rs.
+# Makefile for pond-pool.
 #
 # Convenience wrappers around the cargo commands used in development.
 # Run `make` or `make help` to list targets.
@@ -24,7 +24,7 @@ endif
 	report coverage flamegraph memprofile clean all
 
 help: ## List available targets
-	@echo "pond-rs make targets:"
+	@echo "pond-pool make targets:"
 	@echo "  make test         Run tests on the default feature set"
 	@echo "  make test-all     Run tests + doctests on ALL features (every runtime)"
 	@echo "  make bench         Run all benchmarks (Criterion)"
@@ -94,8 +94,9 @@ build: ## Build the library and all targets
 check: ## Type-check without producing binaries
 	cargo check --all-targets --features $(FEATURES)
 
-clippy: ## Lint with clippy (warnings = errors)
+clippy: ## Lint with clippy (warnings = errors), as CI does
 	cargo clippy --all-targets --features $(FEATURES) -- -D warnings
+	cargo clippy --all-targets --all-features -- -D warnings
 
 fmt: ## Format the code
 	cargo fmt --all
@@ -103,8 +104,10 @@ fmt: ## Format the code
 fmt-check: ## Check formatting without modifying files
 	cargo fmt --all --check
 
-doc: ## Build the API docs
+doc: export RUSTDOCFLAGS := -D warnings
+doc: ## Build the API docs (warnings = errors), as CI does
 	cargo doc --no-deps --features $(FEATURES)
+	cargo doc --no-deps --all-features
 
 clean: ## Remove the target directory
 	cargo clean

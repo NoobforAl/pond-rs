@@ -7,6 +7,10 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    ignore:
+      # Its version is the Rust toolchain to test, not a release of the action:
+      # "updating" it silently raises the MSRV the CI jobs check.
+      - dependency-name: "dtolnay/rust-toolchain"
 
   # Enable version updates for Cargo dependencies (lib + dev-deps).
   - package-ecosystem: "cargo"

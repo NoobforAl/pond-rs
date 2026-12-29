@@ -5,7 +5,8 @@
 //! and add no dependencies:
 //!
 //! * **Delayed** — [`Pool::submit_after`], [`Pool::submit_at`].
-//! * **Recurring** — [`Pool::schedule_every`] (returns a cancellable [`ScheduledTask`]).
+//! * **Recurring** — [`Pool::schedule_every`] and [`Pool::schedule_every_with`]
+//!   (return a cancellable [`ScheduledTask`]).
 //! * **Retry** — [`Pool::submit_with_retry`] with a [`RetryPolicy`].
 //! * **Replication** — [`Pool::submit_n`] (fan-out) or a reusable [`Job`] template.
 //!
@@ -13,17 +14,19 @@
 //! it fires; only the *waiting* happens off-pool. A delayed/recurring/retry task
 //! therefore only counts against the pool's concurrency once it fires.
 
+use std::collections::hash_map::RandomState;
+use std::fmt;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use futures::channel::oneshot;
 use futures::future::{select, BoxFuture, Either};
 
 use crate::cancel::CancelToken;
-use crate::error::Result;
 use crate::pool::{Pool, TaskHandle};
 use crate::runtime::Spawner;
+use crate::slot;
 
 /// Awaits `sleep`. Returns `false` if the pool stops first, so delayed work is
 /// rejected promptly rather than sitting out the rest of its delay.
@@ -59,19 +62,19 @@ impl<S: Spawner> Pool<S> {
         Fut: std::future::Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        let (tx, rx) = oneshot::channel::<Result<T>>();
+        let (tx, rx) = slot::channel::<T>();
         let pool = self.clone();
         let sleep = self.sleep(delay);
         self.spawn_detached(Box::pin(async move {
             if !sleep_unless_stopped(&pool, sleep).await {
-                let _ = tx.send(Err(pool.stop_error()));
+                tx.send(Err(pool.stop_error()));
                 return;
             }
             // `submit_async`, not `submit`: a delayed task must not be lost to a
             // full bounded queue — it waits for a slot instead of rejecting.
             // (The first `.await` is admission; the second runs the task.)
             let result = pool.submit_async(task).await.await;
-            let _ = tx.send(result);
+            tx.send(result);
         }));
         TaskHandle::new(rx)
     }
@@ -93,18 +96,59 @@ impl<S: Spawner> Pool<S> {
     ///
     /// `factory` is called to produce a fresh future for each tick, so it must be
     /// reusable (`Fn`, not `FnOnce`). The first run happens after the first
-    /// interval elapses. Each tick is a fire-and-forget submission to the pool.
+    /// interval elapses. Each tick is a fire-and-forget submission to the pool, so
+    /// runs that outlast the interval overlap; use
+    /// [`schedule_every_with`](Self::schedule_every_with) to prevent that.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `interval` is zero.
     pub fn schedule_every<F, Fut>(&self, interval: Duration, factory: F) -> ScheduledTask
     where
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
+        self.schedule_every_with(interval, Overlap::Allow, factory)
+    }
+
+    /// Like [`schedule_every`](Self::schedule_every), with a choice of what to do
+    /// when a tick comes due while the previous run is still queued or running.
+    ///
+    /// ```
+    /// # #[tokio::main]
+    /// # async fn main() {
+    /// use std::time::Duration;
+    /// use pond::{Overlap, Pool};
+    ///
+    /// let pool = Pool::builder().max_concurrency(2).build();
+    /// let poll = pool.schedule_every_with(Duration::from_secs(5), Overlap::Skip, || async {
+    ///     // At most one of these runs at a time, however long it takes.
+    /// });
+    /// poll.stop();
+    /// # }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if `interval` is zero.
+    pub fn schedule_every_with<F, Fut>(
+        &self,
+        interval: Duration,
+        overlap: Overlap,
+        factory: F,
+    ) -> ScheduledTask
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        assert!(!interval.is_zero(), "interval must be non-zero");
         let cancel = CancelToken::new();
         let pool = self.clone();
         let factory = Arc::new(factory);
         let watch = cancel.clone();
 
         self.spawn_detached(Box::pin(async move {
+            let mut previous: Option<TaskHandle<()>> = None;
             loop {
                 if watch.is_cancelled() || pool.is_stopped() {
                     break;
@@ -120,7 +164,14 @@ impl<S: Spawner> Pool<S> {
                     break;
                 }
                 let f = factory.clone();
-                pool.spawn(move || async move { (f.as_ref())().await });
+                match overlap {
+                    Overlap::Allow => pool.spawn(move || (f.as_ref())()),
+                    Overlap::Skip => {
+                        if previous.as_ref().is_none_or(TaskHandle::is_finished) {
+                            previous = Some(pool.submit(move || (f.as_ref())()));
+                        }
+                    }
+                }
             }
         }));
 
@@ -137,10 +188,10 @@ impl<S: Spawner> Pool<S> {
         &self,
         policy: RetryPolicy,
         factory: F,
-    ) -> TaskHandle<std::result::Result<T, E>>
+    ) -> TaskHandle<Result<T, E>>
     where
         F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = std::result::Result<T, E>> + Send + 'static,
+        Fut: std::future::Future<Output = Result<T, E>> + Send + 'static,
         T: Send + 'static,
         E: Send + 'static,
     {
@@ -158,15 +209,15 @@ impl<S: Spawner> Pool<S> {
         policy: RetryPolicy,
         factory: F,
         should_retry: R,
-    ) -> TaskHandle<std::result::Result<T, E>>
+    ) -> TaskHandle<Result<T, E>>
     where
         F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = std::result::Result<T, E>> + Send + 'static,
+        Fut: std::future::Future<Output = Result<T, E>> + Send + 'static,
         T: Send + 'static,
         E: Send + 'static,
         R: Fn(&E) -> bool + Send + 'static,
     {
-        let (tx, rx) = oneshot::channel::<Result<std::result::Result<T, E>>>();
+        let (tx, rx) = slot::channel::<Result<T, E>>();
         let pool = self.clone();
         let factory = Arc::new(factory);
         self.spawn_detached(Box::pin(async move {
@@ -175,7 +226,7 @@ impl<S: Spawner> Pool<S> {
                 if attempt > 0 && !backoff.is_zero() {
                     let sleep = pool.sleep(policy.delay_for(backoff));
                     if !sleep_unless_stopped(&pool, sleep).await {
-                        let _ = tx.send(Err(pool.stop_error()));
+                        tx.send(Err(pool.stop_error()));
                         return;
                     }
                     if policy.exponential {
@@ -189,18 +240,18 @@ impl<S: Spawner> Pool<S> {
                 let handle = pool.submit_async(move || (f.as_ref())()).await;
                 match handle.await {
                     Ok(Ok(value)) => {
-                        let _ = tx.send(Ok(Ok(value)));
+                        tx.send(Ok(Ok(value)));
                         return;
                     }
                     Ok(Err(e)) => {
                         // Stop early on the last attempt or a non-retryable error.
                         if attempt + 1 >= policy.max_attempts || !should_retry(&e) {
-                            let _ = tx.send(Ok(Err(e)));
+                            tx.send(Ok(Err(e)));
                             return;
                         }
                     }
                     Err(pool_err) => {
-                        let _ = tx.send(Err(pool_err));
+                        tx.send(Err(pool_err));
                         return;
                     }
                 }
@@ -232,12 +283,12 @@ impl<S: Spawner> Pool<S> {
         Fut: std::future::Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
+        let factory = Arc::new(factory);
         (0..count)
             .map(|i| {
-                // Futures are lazy, so creating it here and submitting a closure
-                // that yields it is fine — it isn't polled until the task runs.
-                let fut = factory(i);
-                self.submit(move || fut)
+                // Called inside the task, so a panic lands on that copy's handle.
+                let factory = factory.clone();
+                self.submit(move || (factory.as_ref())(i))
             })
             .collect()
     }
@@ -254,10 +305,22 @@ impl<S: Spawner> Pool<S> {
     }
 }
 
+/// What a recurring schedule does when a tick comes due while the previous run is
+/// still queued or running. See [`Pool::schedule_every_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Overlap {
+    /// Start another run alongside it (the default).
+    #[default]
+    Allow,
+    /// Skip that tick, so at most one run is in flight.
+    Skip,
+}
+
 /// Handle to a recurring task created by [`Pool::schedule_every`].
 ///
 /// Dropping it does **not** stop the schedule; call [`stop`](ScheduledTask::stop).
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct ScheduledTask {
     cancel: CancelToken,
 }
@@ -269,11 +332,13 @@ impl ScheduledTask {
     }
 
     /// Returns `true` if the schedule has been stopped.
+    #[must_use]
     pub fn is_stopped(&self) -> bool {
         self.cancel.is_cancelled()
     }
 
     /// The underlying [`CancelToken`], e.g. to stop the schedule from elsewhere.
+    #[must_use]
     pub fn cancel_token(&self) -> CancelToken {
         self.cancel.clone()
     }
@@ -281,6 +346,7 @@ impl ScheduledTask {
 
 /// Retry behavior for [`Pool::submit_with_retry`].
 #[derive(Debug, Clone, Copy)]
+#[must_use = "a policy does nothing until passed to `submit_with_retry`"]
 pub struct RetryPolicy {
     max_attempts: u32,
     backoff: Duration,
@@ -350,12 +416,17 @@ impl Default for RetryPolicy {
 
 /// Equal jitter: returns a delay in `[base/2, base]`, varied per call.
 ///
-/// No `rand` dependency — a process-wide counter seeds a `splitmix64` mix, so
-/// concurrent retry sequences get different delays (real load spreading) while
-/// staying std-only.
+/// No `rand` dependency — a process-wide counter feeds a `splitmix64` mix, so
+/// concurrent retry sequences get different delays. The counter starts at a value
+/// random per process (from std's hasher keys), so a fleet of processes failing
+/// together doesn't retry in step either.
+// Losing the low bits of a random fraction is fine; it only has to spread.
+#[allow(clippy::cast_precision_loss)]
 fn equal_jitter(base: Duration) -> Duration {
-    static SEED: AtomicU64 = AtomicU64::new(0);
-    let seed = SEED.fetch_add(1, Ordering::Relaxed);
+    static SEED: OnceLock<AtomicU64> = OnceLock::new();
+    let seed = SEED
+        .get_or_init(|| AtomicU64::new(RandomState::new().build_hasher().finish()))
+        .fetch_add(1, Ordering::Relaxed);
     let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -384,8 +455,17 @@ impl<S: Spawner, F> Clone for Job<S, F> {
     }
 }
 
+impl<S: Spawner, F> fmt::Debug for Job<S, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Job")
+            .field("pool", &self.pool)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<S: Spawner, F> Job<S, F> {
     /// Submits one copy of the job, returning its result handle.
+    #[must_use]
     pub fn submit<Fut, T>(&self) -> TaskHandle<T>
     where
         F: Fn() -> Fut + Send + Sync + 'static,
@@ -397,6 +477,7 @@ impl<S: Spawner, F> Job<S, F> {
     }
 
     /// Submits `count` copies of the job concurrently.
+    #[must_use]
     pub fn submit_n<Fut, T>(&self, count: usize) -> Vec<TaskHandle<T>>
     where
         F: Fn() -> Fut + Send + Sync + 'static,

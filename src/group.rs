@@ -8,13 +8,17 @@
 //! A group owns its own [`CancelToken`], so cancelling a group never affects the
 //! parent pool.
 
+use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use futures::FutureExt;
 
 use crate::cancel::{CancelOnDrop, CancelToken};
 use crate::context::TaskContext;
-use crate::error::Error;
+use crate::error::{panic_message, Error};
 use crate::pool::{Pool, TaskHandle};
 use crate::runtime::Spawner;
 use crate::sink::ResultSink;
@@ -38,8 +42,8 @@ pub enum GroupError<E> {
     Pool(Error),
 }
 
-impl<E: std::fmt::Display> std::fmt::Display for GroupError<E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<E: fmt::Display> fmt::Display for GroupError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             GroupError::Task(e) => write!(f, "task error: {e}"),
             GroupError::Pool(e) => write!(f, "{e}"),
@@ -47,7 +51,7 @@ impl<E: std::fmt::Display> std::fmt::Display for GroupError<E> {
     }
 }
 
-impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for GroupError<E> {}
+impl<E: fmt::Debug + fmt::Display> std::error::Error for GroupError<E> {}
 
 /// A group of tasks whose outputs are collected in submission order.
 ///
@@ -56,6 +60,15 @@ pub struct ResultTaskGroup<P: TaskSink, T> {
     pool: P,
     token: CancelToken,
     handles: Vec<TaskHandle<Outcome<T>>>,
+}
+
+impl<P: TaskSink, T> fmt::Debug for ResultTaskGroup<P, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResultTaskGroup")
+            .field("tasks", &self.handles.len())
+            .field("token", &self.token)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<P: TaskSink, T: Send + 'static> ResultTaskGroup<P, T> {
@@ -120,6 +133,10 @@ impl<P: TaskSink, T: Send + 'static> ResultTaskGroup<P, T> {
     /// in submission order is returned. Otherwise, if the group was cancelled and
     /// any task was skipped as a result, the cancellation cause is returned: a
     /// partial `Vec` would silently no longer line up with what was submitted.
+    ///
+    /// # Errors
+    ///
+    /// The first failure or the cancellation cause, as above.
     pub async fn wait(self) -> Result<Vec<T>, Error> {
         let mut out = Vec::with_capacity(self.handles.len());
         let mut first_err: Option<Error> = None;
@@ -178,6 +195,15 @@ pub struct TryTaskGroup<P: TaskSink, T, E> {
     token: CancelToken,
     #[allow(clippy::type_complexity)]
     handles: Vec<TaskHandle<Outcome<Result<T, E>>>>,
+}
+
+impl<P: TaskSink, T, E> fmt::Debug for TryTaskGroup<P, T, E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TryTaskGroup")
+            .field("tasks", &self.handles.len())
+            .field("token", &self.token)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<P: TaskSink, T: Send + 'static, E: Send + 'static> TryTaskGroup<P, T, E> {
@@ -245,6 +271,10 @@ impl<P: TaskSink, T: Send + 'static, E: Send + 'static> TryTaskGroup<P, T, E> {
     /// earliest one in submission order is returned. Otherwise, if the group was
     /// cancelled and any task was skipped as a result, the cancellation cause is
     /// returned as [`GroupError::Pool`].
+    ///
+    /// # Errors
+    ///
+    /// The first failure or the cancellation cause, as above.
     pub async fn wait(self) -> Result<Vec<T>, GroupError<E>> {
         let mut out = Vec::with_capacity(self.handles.len());
         let mut first_err: Option<GroupError<E>> = None;
@@ -287,11 +317,22 @@ impl<P: TaskSink, T: Send + 'static, E: Send + 'static> TryTaskGroup<P, T, E> {
 /// A capped group runs on a dedicated [`Subpool`] of the parent pool, so it can
 /// only use up to `max_concurrency` of the parent's workers — e.g. on a pool of
 /// 100, `max_concurrency(10)` leaves 90 workers for everything else.
+#[must_use = "a builder does nothing until `build` is called"]
 pub struct GroupBuilder<S: Spawner, T> {
     parent: Pool<S>,
     max_concurrency: usize,
     cancel_token: Option<CancelToken>,
     _marker: PhantomData<fn() -> T>,
+}
+
+impl<S: Spawner, T> fmt::Debug for GroupBuilder<S, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroupBuilder")
+            .field("max_concurrency", &self.max_concurrency)
+            .field("cancel_token", &self.cancel_token)
+            .field("parent", &self.parent)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S: Spawner, T: Send + 'static> GroupBuilder<S, T> {
@@ -319,6 +360,7 @@ impl<S: Spawner, T: Send + 'static> GroupBuilder<S, T> {
     }
 
     /// Builds the group.
+    #[must_use]
     pub fn build(self) -> ResultTaskGroup<Subpool<S>, T> {
         let sub = Subpool::from_parts(
             self.parent,
@@ -345,11 +387,22 @@ impl<S: Spawner, T: Send + 'static> GroupBuilder<S, T> {
 
 /// Builder for a [`TryTaskGroup`] with a concurrency cap and/or an external
 /// cancel token. See [`GroupBuilder`].
+#[must_use = "a builder does nothing until `build` is called"]
 pub struct TryGroupBuilder<S: Spawner, T, E> {
     parent: Pool<S>,
     max_concurrency: usize,
     cancel_token: Option<CancelToken>,
     _marker: PhantomData<fn() -> (T, E)>,
+}
+
+impl<S: Spawner, T, E> fmt::Debug for TryGroupBuilder<S, T, E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TryGroupBuilder")
+            .field("max_concurrency", &self.max_concurrency)
+            .field("cancel_token", &self.cancel_token)
+            .field("parent", &self.parent)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S: Spawner, T: Send + 'static, E: Send + 'static> TryGroupBuilder<S, T, E> {
@@ -375,6 +428,7 @@ impl<S: Spawner, T: Send + 'static, E: Send + 'static> TryGroupBuilder<S, T, E> 
     }
 
     /// Builds the group.
+    #[must_use]
     pub fn build(self) -> TryTaskGroup<Subpool<S>, T, E> {
         let sub = Subpool::from_parts(
             self.parent,
@@ -388,9 +442,9 @@ impl<S: Spawner, T: Send + 'static, E: Send + 'static> TryGroupBuilder<S, T, E> 
 
     /// Builds a streaming group that pushes each task's `Result<T, E>` to `sink`
     /// as it completes (both successes and errors flow through the channel).
-    pub fn result_channel<K>(self, sink: K) -> StreamGroup<S, std::result::Result<T, E>>
+    pub fn result_channel<K>(self, sink: K) -> StreamGroup<S, Result<T, E>>
     where
-        K: ResultSink<std::result::Result<T, E>>,
+        K: ResultSink<Result<T, E>>,
     {
         let token = self.cancel_token.unwrap_or_default();
         let sub = Subpool::from_parts(self.parent, self.max_concurrency, usize::MAX, token);
@@ -407,11 +461,60 @@ impl<S: Spawner, T: Send + 'static, E: Send + 'static> TryGroupBuilder<S, T, E> 
 pub struct StreamGroup<S: Spawner, V> {
     sub: Subpool<S>,
     sink: Arc<dyn ResultSink<V>>,
+    failures: Arc<Mutex<StreamFailures>>,
+}
+
+/// What went wrong in a [`StreamGroup`], for `wait` to report.
+#[derive(Default)]
+struct StreamFailures {
+    first_panic: Option<Error>,
+    /// Some task never ran to completion: rejected, cancelled or abandoned.
+    unfinished: bool,
+}
+
+/// Travels with one stream task and records how it failed, if it did. Dropped
+/// unfinished, it marks the task as never completed, whoever discarded it.
+struct StreamReport {
+    failures: Arc<Mutex<StreamFailures>>,
+    finished: bool,
+}
+
+impl StreamReport {
+    fn finish(mut self, panic: Option<Error>) {
+        self.finished = true;
+        if let Some(panic) = panic {
+            let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
+            failures.first_panic.get_or_insert(panic);
+        }
+    }
+}
+
+impl Drop for StreamReport {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.failures
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .unfinished = true;
+        }
+    }
+}
+
+impl<S: Spawner, V> fmt::Debug for StreamGroup<S, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamGroup")
+            .field("subpool", &self.sub)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S: Spawner, V: Send + 'static> StreamGroup<S, V> {
     fn new(sub: Subpool<S>, sink: Arc<dyn ResultSink<V>>) -> Self {
-        Self { sub, sink }
+        Self {
+            sub,
+            sink,
+            failures: Arc::default(),
+        }
     }
 
     /// Submits a task; its output is streamed to the sink on completion.
@@ -422,17 +525,38 @@ impl<S: Spawner, V: Send + 'static> StreamGroup<S, V> {
     {
         let sink = self.sink.clone();
         // Fire-and-forget: the result goes to the sink, not a handle.
+        let report = StreamReport {
+            failures: self.failures.clone(),
+            finished: false,
+        };
         self.sub.spawn(move || async move {
-            let value = task().await;
-            sink.send(value);
+            let run = async move {
+                let value = task().await;
+                sink.send(value);
+            };
+            // Caught here rather than by the subpool, to keep the message.
+            let panic = AssertUnwindSafe(run).catch_unwind().await.err();
+            report.finish(panic.map(|p| Error::Panicked(panic_message(&*p))));
         });
     }
 
     /// Awaits completion of all submitted tasks. Results were delivered to the
     /// sink as they finished. After this the group accepts no more tasks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Panicked`] if a task panicked (the first to do so).
+    /// Otherwise, if any task never completed because the group was cancelled or
+    /// the pool stopped, returns that reason: the results on the sink are then
+    /// incomplete. A panic doesn't cancel the rest of the group.
     pub async fn wait(self) -> crate::error::Result<()> {
         self.sub.stop_and_wait().await;
-        Ok(())
+        let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
+        match failures.first_panic.take() {
+            Some(panic) => Err(panic),
+            None if failures.unfinished => Err(self.sub.stop_error()),
+            None => Ok(()),
+        }
     }
 
     /// Cancels the group: queued tasks are abandoned, running ones finish.

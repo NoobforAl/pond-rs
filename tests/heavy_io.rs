@@ -1,4 +1,4 @@
-#![allow(missing_docs)]
+#![allow(missing_docs, clippy::cast_possible_truncation)]
 #![cfg(feature = "runtime-tokio")]
 //! Heavy-workload tests: real filesystem I/O and high task counts.
 //!
@@ -28,7 +28,7 @@ use pond::Pool;
 /// A unique temp directory for one test.
 ///
 /// Deliberately under the OS temp dir rather than the repo: the working tree
-/// lives on OneDrive, which is slow and can hold locks on files under test.
+/// lives on `OneDrive`, which is slow and can hold locks on files under test.
 fn temp_dir(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
     p.push(format!("pond_io_{}_{tag}", std::process::id()));
@@ -331,9 +331,7 @@ async fn panic_during_io_does_not_poison_the_pool() {
             let path = dir.join(format!("p{i}.txt"));
             pool.submit(move || async move {
                 tokio::fs::write(&path, format!("{i}")).await.unwrap();
-                if i % 7 == 0 {
-                    panic!("task {i} failed mid-write");
-                }
+                assert!(i % 7 != 0, "task {i} failed mid-write");
                 i
             })
         })

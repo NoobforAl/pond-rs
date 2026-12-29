@@ -1,11 +1,11 @@
-# pond-rs
+# pond-pool
 
 An idiomatic, runtime-agnostic worker pool for Rust.
 
 > Inspired by Pond, a Go worker-pool library — this is an independent Rust project, not a
 > binding or a port.
 >
-> The package is published as `pond-rs`; the library is imported as `pond` (`use pond::…`).
+> The package is published as `pond-pool`; the library is imported as `pond` (`use pond::…`).
 
 ## Features
 
@@ -14,13 +14,20 @@ An idiomatic, runtime-agnostic worker pool for Rust.
 - **Pluggable runtime** via the `Spawner` trait — choose your async runtime with a Cargo
   feature: `runtime-tokio` (default), `runtime-smol`, or `runtime-async-std`. Any other runtime
   works by implementing `Spawner` yourself.
-- Task **handles** (awaitable futures), **task groups**, **subpools**, dynamic **resize**,
-  graceful **shutdown**, and **cancellation**.
+- Task **handles** you can await, poll or **abort**, per-task **timeouts**, **task groups**,
+  **subpools**, dynamic **resize**, graceful **shutdown**, and **cancellation**.
+- **Scheduling**: delayed, recurring (optionally never overlapping) and retried tasks.
 - **Context integration**: bridge any external cancellation source or deadline into the pool, and
   hand each task a `TaskContext` to break early or carry/stream data.
 - **Concurrency partitioning**: cap a group or subpool to a slice of the pool (e.g. on a pool of
   100, give a group 10 and leave 90 for everything else).
 - **Min/max workers**: the blocking pool runs a genuine core/max thread model with idle keep-alive.
+
+## Install
+
+```bash
+cargo add pond-pool
+```
 
 ## Quick start
 
@@ -35,6 +42,32 @@ async fn main() {
     assert_eq!(handle.await.unwrap(), 3);
 
     pool.stop_and_wait().await;
+}
+```
+
+## Aborting and time limits
+
+```rust
+use std::future::pending;
+use std::time::Duration;
+use pond::{Error, Overlap, Pool};
+
+#[tokio::main]
+async fn main() {
+    let pool = Pool::builder().max_concurrency(4).build();
+
+    // End one task without touching the rest of the pool.
+    let handle = pool.submit(pending::<()>);
+    handle.abort();
+    assert_eq!(handle.await, Err(Error::Canceled));
+
+    // Limit a task's running time (time spent queued doesn't count).
+    let slow = pool.submit_with_timeout(Duration::from_millis(10), pending::<()>);
+    assert_eq!(slow.await, Err(Error::TimedOut));
+
+    // Every 30s, skipping a tick if the previous run is still going.
+    let job = pool.schedule_every_with(Duration::from_secs(30), Overlap::Skip, || async {});
+    job.stop();
 }
 ```
 
@@ -91,8 +124,7 @@ let _ = handle.wait();
 | `runtime-async-std` | no      | `async-std` adapter (`AsyncStdSpawner`).                         |
 | `blocking`          | yes     | Synchronous, thread-based `blocking::Pool`.                       |
 
-The default features need Rust 1.75; `runtime-smol` and `runtime-async-std` need Rust 1.85. Below
-Rust 1.85, pin Tokio with `cargo update -p tokio --precise 1.53.1`.
+Every feature needs Rust 1.85 or newer.
 
 Pick a non-default runtime with `--no-default-features` plus the runtime you want, then build the
 pool with `Pool::builder_with`:
@@ -119,7 +151,8 @@ cargo bench                        # run throughput benchmarks (Criterion)
 ```
 
 Lint configuration lives in `[lints]` in `Cargo.toml` (forbids `unsafe`, warns on missing docs /
-unreachable `pub`, enables `clippy::all`) plus `clippy.toml` (MSRV).
+missing `Debug` / unreachable `pub`, enables `clippy::pedantic`) plus `clippy.toml` (MSRV). The
+library itself also warns on `unwrap()`.
 
 Benchmarks (Criterion):
 

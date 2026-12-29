@@ -1,2 +1,4 @@
 # Clippy configuration for the pond crate.
-msrv = "1.75.0"
+msrv = "1.85.0"
+# `clippy::unwrap_used` is enabled in `src/lib.rs`; unit tests may still unwrap.
+allow-unwrap-in-tests = true

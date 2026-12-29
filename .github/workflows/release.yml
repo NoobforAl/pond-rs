@@ -52,6 +52,11 @@ jobs:
         run: cargo test --features "$SAFE_FEATURES" --verbose
       - name: Test (no default features)
         run: cargo test --no-default-features --features runtime-tokio --verbose
+      - name: Test (all features)
+        run: cargo test --all-features --verbose
+      # Builds the packaged crate exactly as crates.io users will get it.
+      - name: Publish (dry run)
+        run: cargo publish --dry-run
 
   publish:
     name: Publish to crates.io

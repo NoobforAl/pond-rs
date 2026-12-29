@@ -25,7 +25,7 @@ use std::time::Duration;
 use pond::blocking::Pool;
 use rusqlite::{params, Connection, TransactionBehavior};
 
-/// A unique temp-file DB path for one test, in the OS temp dir (off OneDrive,
+/// A unique temp-file DB path for one test, in the OS temp dir (off `OneDrive`,
 /// which is slow and can hold locks on files under test).
 fn db_path(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -306,11 +306,9 @@ fn failed_transaction_rolls_back_and_pool_continues() {
                     )
                     .unwrap();
                 }
-                if t % 2 == 0 {
-                    // Panic with the transaction still open: `Transaction`'s
-                    // `Drop` rolls back, so none of these rows should survive.
-                    panic!("task {t} failed before commit");
-                }
+                // Panic with the transaction still open: `Transaction`'s
+                // `Drop` rolls back, so none of these rows should survive.
+                assert!(t % 2 != 0, "task {t} failed before commit");
                 tx.commit().unwrap();
                 PER_TASK
             })

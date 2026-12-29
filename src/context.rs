@@ -12,6 +12,7 @@
 //!   each task pull it and send through it.
 
 use std::any::Any;
+use std::fmt;
 use std::sync::Arc;
 
 use crate::cancel::CancelToken;
@@ -26,6 +27,15 @@ pub struct TaskContext {
     shared: Option<Arc<dyn Any + Send + Sync>>,
 }
 
+impl fmt::Debug for TaskContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TaskContext")
+            .field("cancel_token", &self.cancel)
+            .field("has_data", &self.shared.is_some())
+            .finish()
+    }
+}
+
 impl TaskContext {
     pub(crate) fn new(cancel: CancelToken, shared: Option<Arc<dyn Any + Send + Sync>>) -> Self {
         Self { cancel, shared }
@@ -34,6 +44,7 @@ impl TaskContext {
     /// Returns `true` if the owning pool/group has been cancelled.
     ///
     /// Tasks can poll this to abandon work early.
+    #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }
@@ -46,6 +57,7 @@ impl TaskContext {
     }
 
     /// Returns the owning [`CancelToken`].
+    #[must_use]
     pub fn cancel_token(&self) -> CancelToken {
         self.cancel.clone()
     }
@@ -70,6 +82,7 @@ impl TaskContext {
     /// assert_eq!(handle.await.unwrap(), 42);
     /// # }
     /// ```
+    #[must_use]
     pub fn data<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
         self.shared.clone()?.downcast::<T>().ok()
     }

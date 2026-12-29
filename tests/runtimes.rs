@@ -38,12 +38,23 @@ fn eventually(f: impl Fn() -> bool) -> bool {
 /// whichever runtime adapter is passed in.
 fn lifecycle_checks<S: Spawner>(spawner: S) {
     resize_releases_queued_tasks(spawner.clone());
-    resize_round_trip_keeps_the_limit(spawner.clone());
+    resize_round_trip_keeps_the_limit(&spawner);
     panic_before_the_future_is_returned(spawner.clone());
     subpool_settles_when_the_parent_is_stopped_or_cancelled(spawner.clone());
     queued_subpool_tasks_do_not_starve_the_parent(spawner.clone());
     delayed_work_resolves_when_the_pool_stops(spawner.clone());
-    try_group_failure_cancels_queued_tasks(spawner);
+    try_group_failure_cancels_queued_tasks(spawner.clone());
+    abort_and_timeout_end_a_task(spawner);
+}
+
+fn abort_and_timeout_end_a_task<S: Spawner>(spawner: S) {
+    let pool = Pool::builder_with(spawner).max_concurrency(1).build();
+    let aborted = pool.submit(std::future::pending::<()>);
+    aborted.abort();
+    assert_eq!(finishes(aborted), Err(Error::Canceled));
+    let late = pool.submit_with_timeout(Duration::from_millis(20), std::future::pending::<()>);
+    assert_eq!(finishes(late), Err(Error::TimedOut));
+    finishes(async move { pool.stop_and_wait().await });
 }
 
 fn resize_releases_queued_tasks<S: Spawner>(spawner: S) {
@@ -64,7 +75,7 @@ fn resize_releases_queued_tasks<S: Spawner>(spawner: S) {
     finishes(async move { pool.stop_and_wait().await });
 }
 
-fn resize_round_trip_keeps_the_limit<S: Spawner>(spawner: S) {
+fn resize_round_trip_keeps_the_limit<S: Spawner>(spawner: &S) {
     let pool = Pool::builder_with(spawner.clone())
         .max_concurrency(2)
         .build();

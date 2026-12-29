@@ -54,8 +54,8 @@ async fn task_ctx_breaks_early_on_cancel_midrun() {
     let h = pool.submit_ctx(move |ctx| async move {
         s.store(true, Ordering::SeqCst);
         tokio::select! {
-            _ = ctx.cancelled() => "cancelled",
-            _ = sleep(Duration::from_secs(10)) => "completed",
+            () = ctx.cancelled() => "cancelled",
+            () = sleep(Duration::from_secs(10)) => "completed",
         }
     });
 
