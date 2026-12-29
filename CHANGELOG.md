@@ -6,7 +6,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.1.0] - unreleased
+## [0.1.0] - 2026-12-29
 
 First release on crates.io, as `pond-pool` (imported as `pond`). The entries under
 "Fixed" and "Changed" are relative to earlier development versions on GitHub.
