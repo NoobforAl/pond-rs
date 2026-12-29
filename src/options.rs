@@ -1,6 +1,7 @@
 //! Pool configuration and the [`PoolBuilder`].
 
 use std::any::Any;
+use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +16,7 @@ use crate::runtime::Spawner;
 ///
 /// Equivalent to setting the corresponding individual builder methods; fields
 /// left `None` are ignored.
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct PoolConfig {
     /// Name of the pool, also via [`Pool::name`](crate::Pool::name).
     pub pool_name: Option<String>,
@@ -62,6 +63,7 @@ impl From<usize> for QueueSize {
 ///
 /// Create one with [`Pool::builder`] (bound to the enabled `runtime-*` feature)
 /// or [`Pool::builder_with`] (any [`Spawner`]).
+#[must_use = "a builder does nothing until `build` is called"]
 pub struct PoolBuilder<S: Spawner> {
     pub(crate) spawner: S,
     pub(crate) max_concurrency: usize,
@@ -73,6 +75,20 @@ pub struct PoolBuilder<S: Spawner> {
     pub(crate) deadline: Option<Duration>,
     pub(crate) task_data: Option<Arc<dyn Any + Send + Sync>>,
     pub(crate) pool_name: Option<String>,
+}
+
+impl<S: Spawner> fmt::Debug for PoolBuilder<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PoolBuilder")
+            .field("pool_name", &self.pool_name)
+            .field("max_concurrency", &self.max_concurrency)
+            .field("min_concurrency", &self.min_concurrency)
+            .field("queue_size", &self.queue_size)
+            .field("panic_recovery", &self.panic_recovery)
+            .field("deadline", &self.deadline)
+            .field("cancel_token", &self.cancel_token)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S: Spawner> PoolBuilder<S> {
@@ -162,7 +178,8 @@ impl<S: Spawner> PoolBuilder<S> {
     /// Bridges any external cancellation source into the pool — e.g. a
     /// `tokio_util::sync::CancellationToken`'s `cancelled()` future, a
     /// request-scoped future, or a `oneshot` receiver. The future's output is
-    /// ignored. This is the analogue of passing a cancellable `context.Context`.
+    /// ignored, and it is dropped along with the pool if it hasn't completed. This
+    /// is the analogue of passing a cancellable `context.Context`.
     pub fn cancel_when<F>(mut self, fut: F) -> Self
     where
         F: Future + Send + 'static,
@@ -177,7 +194,7 @@ impl<S: Spawner> PoolBuilder<S> {
     /// Shuts the pool down after `dur` elapses (a deadline).
     ///
     /// Uses the runtime's timer via [`Spawner::sleep`](crate::Spawner::sleep), so
-    /// it works on any runtime.
+    /// it works on any runtime. The timer ends with the pool.
     pub fn deadline(mut self, dur: Duration) -> Self {
         self.deadline = Some(dur);
         self

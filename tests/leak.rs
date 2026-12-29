@@ -30,9 +30,7 @@ async fn pool_churn_frees_every_inner() {
         let mut handles = Vec::new();
         for i in 0..50 {
             handles.push(pool.submit(move || async move {
-                if i % 25 == 24 {
-                    panic!("boom");
-                }
+                assert!(i % 25 != 24, "boom");
                 i
             }));
         }

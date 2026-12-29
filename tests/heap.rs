@@ -32,7 +32,7 @@ fn sustained_workload_does_not_grow_live_heap() {
         rt.block_on(async {
             let pool = Pool::builder().max_concurrency(8).build();
             let handles: Vec<_> = (0..n)
-                .map(|i| pool.submit(move || async move { i.wrapping_mul(2654435761) }))
+                .map(|i| pool.submit(move || async move { i.wrapping_mul(2_654_435_761) }))
                 .collect();
             for h in handles {
                 let _ = h.await;

@@ -6,6 +6,7 @@
 //! and each result is pushed to your channel as it completes — no handles to
 //! collect, no `wait()`.
 
+use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -62,9 +63,18 @@ impl<S: Spawner, T> Clone for ResultPool<S, T> {
     }
 }
 
+impl<S: Spawner, T> fmt::Debug for ResultPool<S, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResultPool")
+            .field("pool", &self.pool)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<S: Spawner, T: Send + 'static> ResultPool<S, T> {
     /// Submits a task; its result is sent to the sink on completion
-    /// (fire-and-forget — there is no handle to await).
+    /// (fire-and-forget — there is no handle to await). A task that is rejected,
+    /// cancelled or panics sends nothing.
     pub fn submit<F, Fut>(&self, task: F)
     where
         F: FnOnce() -> Fut + Send + 'static,
@@ -91,6 +101,7 @@ impl<S: Spawner, T: Send + 'static> ResultPool<S, T> {
     }
 
     /// The underlying pool, e.g. to resize it or shut it down.
+    #[must_use]
     pub fn pool(&self) -> &Pool<S> {
         &self.pool
     }

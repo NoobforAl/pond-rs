@@ -15,7 +15,7 @@ use std::time::Duration;
 use pond::blocking::Pool;
 use rusqlite::{params, Connection};
 
-/// A unique temp-file DB path for one test, in the OS temp dir (off OneDrive).
+/// A unique temp-file DB path for one test, in the OS temp dir (off `OneDrive`).
 fn db_path(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
     p.push(format!("pond_sqlite_{}_{tag}.db", std::process::id()));

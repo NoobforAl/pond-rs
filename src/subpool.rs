@@ -8,24 +8,26 @@
 //! cancel, and run task groups.
 
 use std::any::Any;
+use std::fmt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use event_listener::{Event, IntoNotification};
-use futures::channel::oneshot;
 use futures::FutureExt;
 
-use crate::cancel::CancelToken;
+use crate::cancel::{unless_dropped, CancelToken};
 use crate::context::TaskContext;
 use crate::error::{panic_message, Error, Result};
 use crate::group::{ResultTaskGroup, TryTaskGroup};
 use crate::limiter::Limiter;
 use crate::metrics::Metrics;
 use crate::options::QueueSize;
-use crate::pool::{Pool, StopHandle, TaskHandle};
+use crate::pool::{with_timeout, Pool, StopHandle, TaskHandle};
 use crate::runtime::Spawner;
+use crate::slot::{self, is_aborted, unless_aborted};
 use crate::submit::TaskSink;
 
 /// A concurrency-limited child of a [`Pool`].
@@ -54,6 +56,18 @@ impl<S: Spawner> Clone for Subpool<S> {
         Self {
             inner: self.inner.clone(),
         }
+    }
+}
+
+impl<S: Spawner> fmt::Debug for Subpool<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Subpool")
+            .field("max_concurrency", &self.max_concurrency())
+            .field("running", &self.inner.metrics.running())
+            .field("queued", &self.inner.metrics.waiting())
+            .field("stopped", &self.is_stopped())
+            .field("parent", &self.inner.parent)
+            .finish_non_exhaustive()
     }
 }
 
@@ -87,11 +101,10 @@ impl<S: Spawner> Subpool<S> {
     ) -> Self {
         let parent_max = parent.max_concurrency();
         // Validate against the parent's bound.
-        if parent_max != 0 && max_concurrency > parent_max {
-            panic!(
-                "subpool max_concurrency ({max_concurrency}) cannot exceed parent's ({parent_max})"
-            );
-        }
+        assert!(
+            parent_max == 0 || max_concurrency <= parent_max,
+            "subpool max_concurrency ({max_concurrency}) cannot exceed parent's ({parent_max})"
+        );
         // 0 means "inherit the parent's limit" (unbounded if the parent is too).
         let effective = if max_concurrency == 0 {
             parent_max
@@ -122,11 +135,11 @@ impl<S: Spawner> Subpool<S> {
         let cancel = inner.cancel.clone();
         let shutdown = inner.shutdown.clone();
         inner.parent.spawn_detached(Box::pin(async move {
-            if !cancel.cancelled_unless_dropped(&shutdown, &weak).await {
+            if !unless_dropped(cancel.cancelled(), &shutdown, &weak).await {
                 return; // subpool dropped: `SubInner` is gone, nothing to do
             }
             if let Some(inner) = weak.upgrade() {
-                inner.closed.store(true, Ordering::Relaxed);
+                inner.closed.store(true, Ordering::SeqCst);
                 inner.limiter.close();
                 inner.slot.notify(usize::MAX);
                 inner.idle.notify(usize::MAX);
@@ -154,19 +167,30 @@ impl<S: Spawner> Subpool<S> {
         Fut: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
+        self.try_submit(task)
+            .unwrap_or_else(|e| TaskHandle::resolved(Err(e)))
+    }
+
+    /// Submits a task that may run for at most `timeout`. See
+    /// [`Pool::submit_with_timeout`].
+    pub fn submit_with_timeout<F, Fut, T>(&self, timeout: Duration, task: F) -> TaskHandle<T>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
         self.inner.metrics.inc_submitted();
-        if self.is_stopped() {
-            return TaskHandle::resolved(Err(self.stop_error()));
-        }
-        if !self.inner.try_admit() {
-            self.inner.metrics.inc_dropped();
-            return TaskHandle::resolved(Err(Error::QueueFull));
-        }
-        self.spawn_task(task)
+        let spawner = self.inner.parent.spawner().clone();
+        self.try_spawn(with_timeout(spawner, timeout, task))
+            .unwrap_or_else(|e| TaskHandle::resolved(Err(e)))
     }
 
     /// Submits a task, rejecting immediately if the subpool is stopped or its
     /// bounded queue is full.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::QueueFull`], or the reason the subpool or its parent stopped.
     pub fn try_submit<F, Fut, T>(&self, task: F) -> Result<TaskHandle<T>>
     where
         F: FnOnce() -> Fut + Send + 'static,
@@ -174,12 +198,38 @@ impl<S: Spawner> Subpool<S> {
         T: Send + 'static,
     {
         self.inner.metrics.inc_submitted();
+        self.try_spawn(move || task().map(Ok))
+    }
+
+    /// Admits one task. Counts it before checking the stop flags, for the reason
+    /// given on [`Pool`]'s own `admit`.
+    fn admit(&self) -> Result<()> {
         if self.is_stopped() {
             return Err(self.stop_error());
         }
         if !self.inner.try_admit() {
-            self.inner.metrics.inc_dropped();
             return Err(Error::QueueFull);
+        }
+        if self.is_stopped() {
+            self.inner.metrics.dec_waiting();
+            self.inner.dispatch_done();
+            return Err(self.stop_error());
+        }
+        Ok(())
+    }
+
+    /// Admits and spawns a task whose future yields the handle's whole result.
+    fn try_spawn<F, Fut, T>(&self, task: F) -> Result<TaskHandle<T>>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        if let Err(e) = self.admit() {
+            if e == Error::QueueFull {
+                self.inner.metrics.inc_dropped();
+            }
+            return Err(e);
         }
         Ok(self.spawn_task(task))
     }
@@ -194,22 +244,20 @@ impl<S: Spawner> Subpool<S> {
     {
         self.inner.metrics.inc_submitted();
         loop {
-            if self.is_stopped() {
-                return TaskHandle::resolved(Err(self.stop_error()));
-            }
-            if self.inner.try_admit() {
-                break;
+            match self.admit() {
+                Ok(()) => break,
+                Err(Error::QueueFull) => {}
+                Err(e) => return TaskHandle::resolved(Err(e)),
             }
             let listener = self.inner.slot.listen();
-            if self.inner.try_admit() {
-                break;
-            }
-            if self.is_stopped() {
-                return TaskHandle::resolved(Err(self.stop_error()));
+            match self.admit() {
+                Ok(()) => break,
+                Err(Error::QueueFull) => {}
+                Err(e) => return TaskHandle::resolved(Err(e)),
             }
             listener.await;
         }
-        self.spawn_task(task)
+        self.spawn_task(move || task().map(Ok))
     }
 
     /// Fire-and-forget submission (discards the result handle).
@@ -237,13 +285,14 @@ impl<S: Spawner> Subpool<S> {
     fn spawn_task<F, Fut, T>(&self, task: F) -> TaskHandle<T>
     where
         F: FnOnce() -> Fut + Send + 'static,
-        Fut: Future<Output = T> + Send + 'static,
+        Fut: Future<Output = Result<T>> + Send + 'static,
         T: Send + 'static,
     {
         // Queued + outstanding counters were already bumped by the caller's
-        // admission step (`try_admit`), so from here on the guard settles them,
+        // admission step (`admit`), so from here on the guard settles them,
         // whatever happens to the task.
-        let (tx, rx) = oneshot::channel();
+        let (tx, rx) = slot::channel();
+        let aborted = tx.slot().clone();
         let mut guard = SubTask {
             inner: self.inner.clone(),
             tx: Some(tx),
@@ -263,13 +312,20 @@ impl<S: Spawner> Subpool<S> {
         // Take the subpool permit *before* asking the parent for anything: tasks
         // queued here must hold none of the parent's permits or queue slots, or a
         // busy subpool would starve the parent's other work. The result flows
-        // through our own oneshot so we control cancellation, panic capture and
+        // through our own slot so we control cancellation, panic capture and
         // metrics.
         let run = self.inner.clone();
         self.inner.parent.spawn_detached_unboxed(async move {
             let mut guard = guard;
-            // `None` means the subpool was cancelled; the check below disposes.
-            let _permit = run.limiter.acquire().await;
+            // Declared after `guard`, so a task that never runs is dropped before
+            // the guard reports it finished.
+            let task = task;
+            let aborted = Some(&aborted);
+            // `None` means the subpool was cancelled or the handle aborted; the
+            // check below disposes.
+            let _permit = unless_aborted(aborted, run.limiter.acquire())
+                .await
+                .flatten();
 
             guard.queued = false;
             run.metrics.dec_waiting();
@@ -278,11 +334,16 @@ impl<S: Spawner> Subpool<S> {
             if run.cancel.is_cancelled() {
                 return;
             }
+            if is_aborted(aborted) {
+                guard.resolve(Err(Error::Canceled));
+                return;
+            }
 
-            let guard = &mut guard;
-            let run = &run;
-            run.parent
-                .run_reserved(move || async move {
+            // Covers the wait for the parent as well as the task itself.
+            let in_parent = run.parent.run_reserved({
+                let guard = &mut guard;
+                let run = &run;
+                move || async move {
                     // The subpool may have been cancelled while this task waited
                     // for the parent.
                     if run.cancel.is_cancelled() {
@@ -294,17 +355,27 @@ impl<S: Spawner> Subpool<S> {
                     // in the closure's synchronous part.
                     let body = async move { task().await };
                     match AssertUnwindSafe(body).catch_unwind().await {
-                        Ok(value) => {
-                            run.metrics.inc_successful();
-                            guard.resolve(Ok(value));
+                        Ok(result) => {
+                            if result.is_ok() {
+                                run.metrics.inc_successful();
+                            } else {
+                                run.metrics.inc_failed();
+                            }
+                            guard.resolve(result);
                         }
                         Err(payload) => {
                             run.metrics.inc_failed();
-                            guard.resolve(Err(Error::Panicked(panic_message(payload))));
+                            guard.resolve(Err(Error::Panicked(panic_message(&*payload))));
                         }
                     }
-                })
-                .await;
+                }
+            });
+            if unless_aborted(aborted, in_parent).await.is_none() {
+                if guard.running {
+                    run.metrics.inc_canceled();
+                }
+                guard.resolve(Err(Error::Canceled));
+            }
         });
 
         TaskHandle::new(rx)
@@ -312,20 +383,22 @@ impl<S: Spawner> Subpool<S> {
 
     /// Returns `true` if the subpool has been stopped or cancelled, or its parent
     /// has (a subpool can't run anything once its parent is stopped).
+    #[must_use]
     pub fn is_stopped(&self) -> bool {
-        self.inner.closed.load(Ordering::Relaxed)
+        self.inner.closed.load(Ordering::SeqCst)
             || self.inner.cancel.is_cancelled()
             || self.inner.parent.is_stopped()
     }
 
-    fn stop_error(&self) -> Error {
+    pub(crate) fn stop_error(&self) -> Error {
         self.inner.stop_error()
     }
 
     /// Signals the subpool to stop and returns a future that completes once its
     /// queued and running tasks finish. The parent pool is unaffected.
+    #[must_use]
     pub fn stop(&self) -> StopHandle {
-        self.inner.closed.store(true, Ordering::Relaxed);
+        self.inner.closed.store(true, Ordering::SeqCst);
         self.inner.slot.notify(usize::MAX);
         let inner = self.inner.clone();
         StopHandle::new(Box::pin(async move { inner.wait_idle().await }))
@@ -343,6 +416,7 @@ impl<S: Spawner> Subpool<S> {
     }
 
     /// Returns the [`CancelToken`] driving this subpool's cancellation.
+    #[must_use]
     pub fn cancel_token(&self) -> CancelToken {
         self.inner.cancel.clone()
     }
@@ -358,27 +432,29 @@ impl<S: Spawner> Subpool<S> {
     /// Panics if `max_concurrency` exceeds the parent's bound.
     pub fn resize(&self, max_concurrency: usize) {
         let parent_max = self.inner.parent.max_concurrency();
-        if parent_max != 0 && max_concurrency > parent_max {
-            panic!(
-                "subpool max_concurrency ({max_concurrency}) cannot exceed parent's ({parent_max})"
-            );
-        }
+        assert!(
+            parent_max == 0 || max_concurrency <= parent_max,
+            "subpool max_concurrency ({max_concurrency}) cannot exceed parent's ({parent_max})"
+        );
         self.inner.limiter.set_limit(max_concurrency);
         // A higher limit means more free workers, which also frees queue room.
         self.inner.slot.notify(usize::MAX);
     }
 
     /// The subpool's effective maximum concurrency (`0` == unbounded).
+    #[must_use]
     pub fn max_concurrency(&self) -> usize {
         self.inner.limiter.limit()
     }
 
     /// Creates a [`ResultTaskGroup`] scoped to this subpool.
+    #[must_use]
     pub fn group<T: Send + 'static>(&self) -> ResultTaskGroup<Subpool<S>, T> {
         ResultTaskGroup::new(self.clone())
     }
 
     /// Creates a [`TryTaskGroup`] scoped to this subpool.
+    #[must_use]
     pub fn try_group<T: Send + 'static, E: Send + 'static>(
         &self,
     ) -> TryTaskGroup<Subpool<S>, T, E> {
@@ -388,7 +464,7 @@ impl<S: Spawner> Subpool<S> {
 
 impl<S: Spawner> SubInner<S> {
     fn is_idle(&self) -> bool {
-        self.outstanding.load(Ordering::Relaxed) == 0
+        self.outstanding.load(Ordering::SeqCst) == 0
     }
 
     /// Why this subpool isn't accepting or running work. The parent comes before
@@ -399,7 +475,7 @@ impl<S: Spawner> SubInner<S> {
             self.cancel.cause().unwrap_or(Error::Canceled)
         } else if self.parent.is_stopped() {
             self.parent.stop_error()
-        } else if self.closed.load(Ordering::Relaxed) {
+        } else if self.closed.load(Ordering::SeqCst) {
             Error::PoolStopped
         } else {
             Error::Canceled
@@ -414,7 +490,7 @@ impl<S: Spawner> SubInner<S> {
             .metrics
             .try_reserve_waiting(self.capacity, || self.limiter.available())
         {
-            self.outstanding.fetch_add(1, Ordering::Relaxed);
+            self.outstanding.fetch_add(1, Ordering::SeqCst);
             true
         } else {
             false
@@ -424,7 +500,7 @@ impl<S: Spawner> SubInner<S> {
     /// Records a task reaching a terminal state; signals idle if it was the last.
     #[inline]
     fn dispatch_done(&self) {
-        if self.outstanding.fetch_sub(1, Ordering::Relaxed) == 1 {
+        if self.outstanding.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.idle.notify(usize::MAX);
         }
     }
@@ -472,11 +548,22 @@ impl<S: Spawner> TaskSink for Subpool<S> {
 
 /// Builder for a [`Subpool`] with a concurrency cap, a bounded queue, and/or an
 /// external cancel token (the analogue of Go pond's `NewSubpoolContext`).
+#[must_use = "a builder does nothing until `build` is called"]
 pub struct SubpoolBuilder<S: Spawner> {
     parent: Pool<S>,
     max_concurrency: usize,
     queue_size: QueueSize,
     cancel_token: CancelToken,
+}
+
+impl<S: Spawner> fmt::Debug for SubpoolBuilder<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubpoolBuilder")
+            .field("max_concurrency", &self.max_concurrency)
+            .field("queue_size", &self.queue_size)
+            .field("parent", &self.parent)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S: Spawner> SubpoolBuilder<S> {
@@ -520,6 +607,7 @@ impl<S: Spawner> SubpoolBuilder<S> {
     /// # Panics
     ///
     /// Panics if `max_concurrency` exceeds the parent's bound (when bounded).
+    #[must_use]
     pub fn build(self) -> Subpool<S> {
         Subpool::from_parts(
             self.parent,
@@ -536,7 +624,7 @@ impl<S: Spawner> SubpoolBuilder<S> {
 /// task that never produced a result resolves its handle with the stop error.
 struct SubTask<S: Spawner, T> {
     inner: Arc<SubInner<S>>,
-    tx: Option<oneshot::Sender<Result<T>>>,
+    tx: Option<slot::Sender<T>>,
     queued: bool,
     running: bool,
     reserved: bool,
@@ -545,7 +633,7 @@ struct SubTask<S: Spawner, T> {
 impl<S: Spawner, T> SubTask<S, T> {
     fn resolve(&mut self, result: Result<T>) {
         if let Some(tx) = self.tx.take() {
-            let _ = tx.send(result);
+            tx.send(result);
         }
     }
 }

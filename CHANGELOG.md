@@ -6,27 +6,24 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Performance
-- **One fewer heap allocation per submitted task.** `Spawner` gained a
-  `spawn_unboxed` method (defaulted, so existing implementations are unaffected)
-  that hands the runtime the concrete task future instead of a `Box`ed one. The
-  runtime's own task cell now stores the future inline, cutting per-task
-  allocations from 3.05 to 2.04 and removing a pointer indirection from every
-  poll. Measured against raw `tokio::spawn` in the same run, pond's per-task
-  overhead drops from ~317 ns to ~200 ns; `async_group` throughput improves
-  ~26%.
-- **Lock-free admission for unbounded queues.** `try_reserve_waiting` now takes
-  a plain `fetch_add` when the queue is unbounded (the default) instead of the
-  compare-exchange loop needed to enforce a bound, so concurrent submitters no
-  longer retry against each other on a check that can never fail. Worth ~5% on
-  the 8-producer `async_many_producers` bench; neutral on single-producer paths,
-  as expected.
-- **No `Arc` traffic for the per-task guards.** `PermitGuard`, `RunningGuard`
-  and the subpool's `SubPermit` now borrow the pool's `Inner` (which the task
-  future already owns for its whole life) instead of cloning an `Arc`, removing
-  two atomic refcount round-trips per task.
+## [0.1.0] - 2026-12-29
+
+First release on crates.io, as `pond-pool` (imported as `pond`). The entries under
+"Fixed" and "Changed" are relative to earlier development versions on GitHub.
 
 ### Added
+- Async `Pool` with bounded concurrency over a pluggable `Spawner` (Tokio out of
+  the box), awaitable task handles, task groups, subpools, dynamic resize,
+  graceful shutdown, cancellation and deadlines.
+- Blocking `blocking::Pool` with a core/max thread model and idle keep-alive.
+- `TaskHandle::abort` (ends one task, queued or running) and
+  `TaskHandle::is_finished`. On the blocking pool: `BlockingTaskHandle::is_finished`,
+  `try_wait` and `wait_timeout`.
+- `submit_with_timeout` on `Pool` and `Subpool`: limits a task's running time and
+  resolves with the new `Error::TimedOut`.
+- `schedule_every_with` and `Overlap::Skip`, for recurring tasks that must not
+  overlap themselves.
+- `Debug` for every public type, without requiring it of your task results.
 - `tests/heavy_io.rs`: heavy-workload tests driving the async pool with real
   filesystem I/O and high task counts — concurrent file round-trips, the
   concurrency cap under real I/O (rather than a `sleep` stand-in), 20k tasks to
@@ -41,8 +38,85 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `tests/heap_profile.rs`: an `#[ignore]`d dhat harness that writes a full
   allocation profile to `target/dhat-heap.json` (`make memprofile`), for
   attributing per-task heap cost. Complements the assertion-only `heap.rs`.
+- `join_all(handles)` to await a `Vec<TaskHandle<T>>` and collect results in order.
+- `RetryPolicy::max_backoff` (cap exponential growth) and `RetryPolicy::jitter`
+  (equal jitter, no `rand` dependency); `Pool::submit_with_retry_if` to retry only
+  errors matching a predicate.
+- A many-producers contention benchmark and randomized concurrency stress tests
+  (`tests/stress.rs`), plus lifecycle/leak regression tests (`tests/lifecycle.rs`).
+- Builder config for streaming: a `ResultSink<T>` channel interface
+  (impl'd for `async_channel::Sender`, extensible to any channel via a newtype);
+  `Pool::results_to` → a typed `ResultPool` that streams each result to a sink;
+  `GroupBuilder`/`TryGroupBuilder::result_channel` → a `StreamGroup` that streams
+  results as they finish; and `PoolBuilder::pool_name` (plus a bulk `PoolConfig`
+  via `.config(..)`). All runtime-agnostic; a `config_channels` example
+  demonstrates them.
+- Task scheduling & management on `Pool` (and the default-pool free functions):
+  delayed (`submit_after`, `submit_at`), recurring (`schedule_every` → cancellable
+  `ScheduledTask`), retry-on-failure (`submit_with_retry` + `RetryPolicy`), and
+  replication — fan-out (`submit_n`) or a reusable `Job` template. All
+  runtime-agnostic (built on `Spawner::sleep`), with a `scheduling` example.
+- Additional async runtime adapters selectable by feature: `runtime-smol`
+  (`SmolSpawner`, backed by `async-global-executor`) and `runtime-async-std`
+  (`AsyncStdSpawner`), alongside the default `runtime-tokio`.
+- `Spawner::sleep` so deadline-based cancellation (`PoolBuilder::deadline`) works
+  on every runtime, not just Tokio.
+- New examples: graceful shutdown, custom spawner, backpressure, panic recovery,
+  cancel/deadline, dynamic resize, streaming results, smol runtime, and bounded
+  concurrent HTTP requests (self-contained, no network).
+- Shared integration-test utilities and a `MockSpawner` test double; unit tests
+  for the pool, blocking pool, groups, and subpools; property tests for counter
+  invariants.
+- Leak/heap regression tests: `tests/leak.rs` (pool/subpool churn with `Weak`
+  probes, fire-and-forget storm drain) and `tests/heap.rs` (dhat-based live-heap
+  growth check across 100k tasks; dhat is a dev-dependency only). A
+  `lifecycle_bench` Criterion benchmark for short-lived pool/subpool churn.
+- Project hygiene: `CHANGELOG.md`, `CONTRIBUTING.md`, `deny.toml`, crates.io
+  metadata, MSRV CI check, and `cargo test --doc` in CI.
+
+### Changed
+- The minimum supported Rust version is now 1.85 (was 1.75), matching current Tokio.
+  Every feature builds on it, with no dependency pinning.
+- Bumped `rusqlite` (dev-only) to 0.44, and CI to `actions/checkout` v7 and
+  `codecov/codecov-action` v7.
+- **`queue_size` now counts only tasks waiting behind busy workers.** A burst that
+  free workers can absorb is no longer rejected with `QueueFull` (10 idle workers
+  and `queue_size(1)` used to reject the second task of a burst), and
+  `submit_async` now wakes when a worker frees up. As a result `queue_size(0)` works
+  as "no queue": async pools run a task if a worker is free and otherwise reject,
+  or wait in `submit_async`, which used to hang. Blocking `submit` waits for a free
+  worker; on blocking pools `queue_size(0)` used to be silently unbounded.
+- **Cancelled groups report it.** `wait()` now returns the cancellation cause if
+  the group was cancelled and any task was skipped, as documented, instead of
+  `Ok` with the skipped results silently missing.
+- **`Subpool` follows its parent's shutdown.** `is_stopped()` is now also `true`
+  once the parent is stopped, and new submissions are rejected right away with the
+  parent's stop error. Queued subpool tasks count towards the parent's graceful
+  stop, and a parent cancel abandons them with its cause.
+- **Bounded blocking pools now apply real backpressure:** a `queue_size`-bounded
+  blocking `Pool` (not `non_blocking`) blocks `submit` until a queue slot frees,
+  instead of silently ignoring the bound. `non_blocking` still drops with
+  `QueueFull`, and unbounded pools are unchanged.
+- Non-Tokio runtimes use native timers: the `runtime-smol` adapter sleeps via
+  `async-io` and `runtime-async-std` via `async_std::task::sleep`, so scheduled
+  work no longer spawns a blocking OS thread per sleep.
+- Cache-line-pad the metric counters to avoid false sharing under many concurrent
+  producers (measured ~3-4% throughput gain on the contention benchmark).
 
 ### Fixed
+- **`stop_and_wait` really waits.** On the blocking pool, a second concurrent caller
+  returned while tasks were still running, and calling it from one of the pool's own
+  tasks hung. On async pools and subpools, a submit racing the stop could be
+  accepted and run after `stop_and_wait` had returned.
+- **`StreamGroup::wait` reports failures.** It returned `Ok` even if tasks had
+  panicked or never ran.
+- `deadline` and `cancel_when` no longer leave a background task behind after their
+  pool is dropped.
+- `schedule_every` rejects a zero interval (it panics) instead of flooding the queue.
+- A panic in a `submit_n` factory now lands on that copy's handle, not the caller.
+- Retry jitter differs between processes, so a fleet no longer retries in step.
+- A blocking pool stopped while growing could keep `stop_and_wait` waiting for a
+  whole keep-alive period.
 - **Subpools no longer starve their parent.** A queued subpool task used to hold a
   parent permit while it waited for a subpool permit, so a small subpool with a
   backlog could occupy every parent worker. A task now takes its subpool permit
@@ -96,71 +170,25 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reservation. `resize` is serialized so concurrent calls can't drift the permit
   budget.
 
-### Changed
-- Tokio 1.54 raised its minimum to Rust 1.85. pond's MSRV stays 1.75, but on Rust
-  older than 1.85 Tokio must be pinned: `cargo update -p tokio --precise 1.53.1`.
-- Bumped `rusqlite` (dev-only) to 0.41, and CI to `actions/checkout` v7 and
-  `codecov/codecov-action` v7.
-- **`queue_size` now counts only tasks waiting behind busy workers.** A burst that
-  free workers can absorb is no longer rejected with `QueueFull` (10 idle workers
-  and `queue_size(1)` used to reject the second task of a burst), and
-  `submit_async` now wakes when a worker frees up. As a result `queue_size(0)` works
-  as "no queue": async pools run a task if a worker is free and otherwise reject,
-  or wait in `submit_async`, which used to hang. Blocking `submit` waits for a free
-  worker; on blocking pools `queue_size(0)` used to be silently unbounded.
-- **Cancelled groups report it.** `wait()` now returns the cancellation cause if
-  the group was cancelled and any task was skipped, as documented, instead of
-  `Ok` with the skipped results silently missing.
-- **`Subpool` follows its parent's shutdown.** `is_stopped()` is now also `true`
-  once the parent is stopped, and new submissions are rejected right away with the
-  parent's stop error. Queued subpool tasks count towards the parent's graceful
-  stop, and a parent cancel abandons them with its cause.
-- **Bounded blocking pools now apply real backpressure:** a `queue_size`-bounded
-  blocking `Pool` (not `non_blocking`) blocks `submit` until a queue slot frees,
-  instead of silently ignoring the bound. `non_blocking` still drops with
-  `QueueFull`, and unbounded pools are unchanged.
-- Non-Tokio runtimes use native timers: the `runtime-smol` adapter sleeps via
-  `async-io` and `runtime-async-std` via `async_std::task::sleep`, so scheduled
-  work no longer spawns a blocking OS thread per sleep.
-- Cache-line-pad the metric counters to avoid false sharing under many concurrent
-  producers (measured ~3-4% throughput gain on the contention benchmark).
-
-### Added
-- `join_all(handles)` to await a `Vec<TaskHandle<T>>` and collect results in order.
-- `RetryPolicy::max_backoff` (cap exponential growth) and `RetryPolicy::jitter`
-  (equal jitter, no `rand` dependency); `Pool::submit_with_retry_if` to retry only
-  errors matching a predicate.
-- A many-producers contention benchmark and randomized concurrency stress tests
-  (`tests/stress.rs`), plus lifecycle/leak regression tests (`tests/lifecycle.rs`).
-- Builder config for streaming: a `ResultSink<T>` channel interface
-  (impl'd for `async_channel::Sender`, extensible to any channel via a newtype);
-  `Pool::results_to` → a typed `ResultPool` that streams each result to a sink;
-  `GroupBuilder`/`TryGroupBuilder::result_channel` → a `StreamGroup` that streams
-  results as they finish; and `PoolBuilder::pool_name` (plus a bulk `PoolConfig`
-  via `.config(..)`). All runtime-agnostic; a `config_channels` example
-  demonstrates them.
-- Task scheduling & management on `Pool` (and the default-pool free functions):
-  delayed (`submit_after`, `submit_at`), recurring (`schedule_every` → cancellable
-  `ScheduledTask`), retry-on-failure (`submit_with_retry` + `RetryPolicy`), and
-  replication — fan-out (`submit_n`) or a reusable `Job` template. All
-  runtime-agnostic (built on `Spawner::sleep`), with a `scheduling` example.
-- Additional async runtime adapters selectable by feature: `runtime-smol`
-  (`SmolSpawner`, backed by `async-global-executor`) and `runtime-async-std`
-  (`AsyncStdSpawner`), alongside the default `runtime-tokio`.
-- `Spawner::sleep` so deadline-based cancellation (`PoolBuilder::deadline`) works
-  on every runtime, not just Tokio.
-- New examples: graceful shutdown, custom spawner, backpressure, panic recovery,
-  cancel/deadline, dynamic resize, streaming results, smol runtime, and bounded
-  concurrent HTTP requests (self-contained, no network).
-- Shared integration-test utilities and a `MockSpawner` test double; unit tests
-  for the pool, blocking pool, groups, and subpools; property tests for counter
-  invariants.
-- Leak/heap regression tests: `tests/leak.rs` (pool/subpool churn with `Weak`
-  probes, fire-and-forget storm drain) and `tests/heap.rs` (dhat-based live-heap
-  growth check across 100k tasks; dhat is a dev-dependency only). A
-  `lifecycle_bench` Criterion benchmark for short-lived pool/subpool churn.
-- Project hygiene: `CHANGELOG.md`, `CONTRIBUTING.md`, `deny.toml`, crates.io
-  metadata, MSRV CI check, and `cargo test --doc` in CI.
+### Performance
+- **One fewer heap allocation per submitted task.** `Spawner` gained a
+  `spawn_unboxed` method (defaulted, so existing implementations are unaffected)
+  that hands the runtime the concrete task future instead of a `Box`ed one. The
+  runtime's own task cell now stores the future inline, cutting per-task
+  allocations from 3.05 to 2.04 and removing a pointer indirection from every
+  poll. Measured against raw `tokio::spawn` in the same run, pond's per-task
+  overhead drops from ~317 ns to ~200 ns; `async_group` throughput improves
+  ~26%.
+- **Lock-free admission for unbounded queues.** `try_reserve_waiting` now takes
+  a plain `fetch_add` when the queue is unbounded (the default) instead of the
+  compare-exchange loop needed to enforce a bound, so concurrent submitters no
+  longer retry against each other on a check that can never fail. Worth ~5% on
+  the 8-producer `async_many_producers` bench; neutral on single-producer paths,
+  as expected.
+- **No `Arc` traffic for the per-task guards.** `PermitGuard`, `RunningGuard`
+  and the subpool's `SubPermit` now borrow the pool's `Inner` (which the task
+  future already owns for its whole life) instead of cloning an `Arc`, removing
+  two atomic refcount round-trips per task.
 
 ### Security
 - Pinned `event-listener >= 5.4.2` (fixes RUSTSEC-2026-0221, `!Send` tags
@@ -168,28 +196,6 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   bumped to 0.9.20 (RUSTSEC-2026-0204). `cargo audit` is now clean of
   vulnerabilities; the remaining advisory is the informational
   "async-std discontinued" warning on the opt-in `runtime-async-std` feature.
-
-### Removed
-- **Observability features and crates:** the `tracing`, `tokio-console`, `tracy`
-  and `dhat-heap` features (and their optional dependencies) are gone, along
-  with the `monitor` module, instrumentation sites and profiling examples. The
-  crate now ships no monitoring/observability surface; instrument it from the
-  caller if needed.
-- **Public metrics API:** `MetricsSnapshot`, `Pool::metrics()`,
-  `blocking::Pool::metrics()`, the per-counter accessors on pools/subpools, and
-  `PoolBuilder::metrics_channel` (periodic snapshot export). The internal
-  counters still drive bounded-queue admission and backpressure, but are no
-  longer exposed.
-
-## [0.1.0]
-
-### Added
-- Initial release: an idiomatic, runtime-agnostic worker pool for Rust.
-- Async `Pool` with bounded concurrency over a pluggable `Spawner` (Tokio out of
-  the box), awaitable task handles, task groups, subpools, dynamic resize,
-  graceful shutdown, cancellation, deadlines, and metrics.
-- Blocking `blocking::Pool` with a core/max thread model and idle keep-alive.
-- Optional `tracing` instrumentation and `tokio-console` integration.
 
 [Unreleased]: https://github.com/NoobforAl/pond-rs/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/NoobforAl/pond-rs/releases/tag/v0.1.0

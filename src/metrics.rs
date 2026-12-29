@@ -126,15 +126,16 @@ impl Metrics {
     }
 
     /// Number of tasks queued but not yet running. The blocking pool reads this
-    /// to decide whether to grow.
-    #[cfg(any(feature = "blocking", test))]
-    #[cfg_attr(
-        not(any(feature = "blocking", feature = "runtime-tokio")),
-        allow(dead_code)
-    )]
+    /// to decide whether to grow, and both pools show it in `Debug`.
     #[inline]
     pub(crate) fn waiting(&self) -> u64 {
         self.inner.waiting.load(Ordering::Relaxed)
+    }
+
+    /// Number of tasks currently executing.
+    #[inline]
+    pub(crate) fn running(&self) -> u64 {
+        self.inner.running_workers.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -164,11 +165,6 @@ impl Metrics {
 #[cfg(test)]
 #[cfg_attr(not(feature = "runtime-tokio"), allow(dead_code))]
 impl Metrics {
-    #[inline]
-    pub(crate) fn running(&self) -> u64 {
-        self.inner.running_workers.load(Ordering::Relaxed)
-    }
-
     #[inline]
     pub(crate) fn submitted(&self) -> u64 {
         self.inner.submitted.load(Ordering::Relaxed)

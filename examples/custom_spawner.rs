@@ -1,6 +1,6 @@
 //! Run a pool on a custom runtime by implementing the `Spawner` trait.
 //!
-//! This toy spawner runs each task on its own thread (via `futures` block_on),
+//! This toy spawner runs each task on its own thread (via `futures` `block_on`),
 //! proving the pool is genuinely runtime-agnostic — no Tokio involved.
 //!
 //! Run with: `cargo run --example custom_spawner`

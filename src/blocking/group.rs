@@ -4,6 +4,8 @@
 //! [`TryTaskGroup`](crate::TryTaskGroup): submit many related blocking tasks and
 //! collect their results in submission order, with first-error short-circuiting.
 
+use std::fmt;
+
 use crate::cancel::{CancelOnDrop, CancelToken};
 use crate::error::Error;
 use crate::group::GroupError;
@@ -23,6 +25,15 @@ pub struct BlockingResultGroup<T> {
     pool: Pool,
     token: CancelToken,
     handles: Vec<BlockingTaskHandle<Outcome<T>>>,
+}
+
+impl<T> fmt::Debug for BlockingResultGroup<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlockingResultGroup")
+            .field("tasks", &self.handles.len())
+            .field("token", &self.token)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T: Send + 'static> BlockingResultGroup<T> {
@@ -55,6 +66,7 @@ impl<T: Send + 'static> BlockingResultGroup<T> {
     }
 
     /// Returns the group's [`CancelToken`].
+    #[must_use]
     pub fn cancel_token(&self) -> CancelToken {
         self.token.clone()
     }
@@ -70,6 +82,10 @@ impl<T: Send + 'static> BlockingResultGroup<T> {
     /// `wait` is running yet. If any task panicked, the error of the earliest one
     /// in submission order is returned. Otherwise, if the group was cancelled and
     /// any task was skipped as a result, the cancellation cause is returned.
+    ///
+    /// # Errors
+    ///
+    /// The first failure or the cancellation cause, as above.
     pub fn wait(self) -> Result<Vec<T>, Error> {
         let mut out = Vec::with_capacity(self.handles.len());
         let mut first_err: Option<Error> = None;
@@ -108,6 +124,15 @@ pub struct BlockingTryGroup<T, E> {
     handles: Vec<BlockingTaskHandle<Outcome<Result<T, E>>>>,
 }
 
+impl<T, E> fmt::Debug for BlockingTryGroup<T, E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlockingTryGroup")
+            .field("tasks", &self.handles.len())
+            .field("token", &self.token)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<T: Send + 'static, E: Send + 'static> BlockingTryGroup<T, E> {
     pub(crate) fn new(pool: Pool) -> Self {
         Self {
@@ -140,6 +165,7 @@ impl<T: Send + 'static, E: Send + 'static> BlockingTryGroup<T, E> {
     }
 
     /// Returns the group's [`CancelToken`].
+    #[must_use]
     pub fn cancel_token(&self) -> CancelToken {
         self.token.clone()
     }
@@ -157,6 +183,10 @@ impl<T: Send + 'static, E: Send + 'static> BlockingTryGroup<T, E> {
     /// earliest one in submission order is returned. Otherwise, if the group was
     /// cancelled and any task was skipped as a result, the cancellation cause is
     /// returned as [`GroupError::Pool`].
+    ///
+    /// # Errors
+    ///
+    /// The first failure or the cancellation cause, as above.
     pub fn wait(self) -> Result<Vec<T>, GroupError<E>> {
         let mut out = Vec::with_capacity(self.handles.len());
         let mut first_err: Option<GroupError<E>> = None;

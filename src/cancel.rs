@@ -7,9 +7,11 @@
 //! so waiters can learn *why* cancellation happened (e.g. the pool was stopped
 //! versus an explicit cancel).
 
+use std::fmt;
 use std::future::Future;
+use std::pin::pin;
 use std::sync::atomic::{fence, AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use event_listener::Event;
 use futures::future::{select, Either};
@@ -48,8 +50,18 @@ impl Default for CancelToken {
     }
 }
 
+impl fmt::Debug for CancelToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelToken")
+            .field("cancelled", &self.is_cancelled())
+            .field("cause", &self.cause())
+            .finish()
+    }
+}
+
 impl CancelToken {
     /// Creates a new, un-cancelled token.
+    #[must_use]
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -72,7 +84,11 @@ impl CancelToken {
         // Set the cause before flipping the flag so a waiter that observes
         // cancellation always sees a cause.
         {
-            let mut guard = self.inner.cause.lock().unwrap();
+            let mut guard = self
+                .inner
+                .cause
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if guard.is_none() {
                 *guard = Some(cause);
             }
@@ -86,6 +102,7 @@ impl CancelToken {
     }
 
     /// Returns `true` if the token has been cancelled.
+    #[must_use]
     pub fn is_cancelled(&self) -> bool {
         // ordering: `Acquire` pairs with the `Release` swap in `cancel_with` so a
         // reader that sees `true` also sees the recorded cause.
@@ -95,7 +112,11 @@ impl CancelToken {
     /// Returns the recorded cancellation cause, if cancelled.
     pub fn cause(&self) -> Option<Error> {
         if self.is_cancelled() {
-            self.inner.cause.lock().unwrap().clone()
+            self.inner
+                .cause
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
         } else {
             None
         }
@@ -124,8 +145,12 @@ impl CancelToken {
     /// Cancels this token after `dur` elapses (a deadline).
     ///
     /// Uses the runtime's timer via [`Spawner::sleep`]; the watcher is spawned on
-    /// `spawner`. Works on any runtime — Tokio uses its native timer, others fall
-    /// back to a blocking sleep offloaded via `spawn_blocking`.
+    /// `spawner`. The bundled runtime adapters all use native timers; a custom
+    /// [`Spawner`] without its own `sleep` falls back to a blocking one.
+    ///
+    /// The watcher lives until the deadline passes, even if the token is dropped or
+    /// cancelled first. [`PoolBuilder::deadline`](crate::PoolBuilder::deadline)
+    /// ends with its pool instead.
     pub fn cancel_after<S>(&self, spawner: &S, dur: std::time::Duration)
     where
         S: Spawner,
@@ -152,31 +177,24 @@ impl CancelToken {
             listener.await;
         }
     }
+}
 
-    /// Waits for cancellation on behalf of a background watcher that must not
-    /// outlive `owner`. Returns `true` if cancelled, or `false` once `owner` is
-    /// gone (its `Drop` must notify `shutdown`).
-    ///
-    /// The watcher may first run after `owner` has already dropped, when the
-    /// notification has come and gone. Registering the listener and only then
-    /// checking `owner` covers both orderings.
-    pub(crate) async fn cancelled_unless_dropped<T>(
-        &self,
-        shutdown: &Event,
-        owner: &Weak<T>,
-    ) -> bool {
-        let dropped = shutdown.listen();
-        // ordering: pairs with the full fence in `Event::notify`, so either this
-        // load sees the strong count at zero or the notify sees the listener.
-        fence(Ordering::SeqCst);
-        if owner.strong_count() == 0 {
-            return false;
-        }
-        matches!(
-            select(Box::pin(self.cancelled()), dropped).await,
-            Either::Left(_)
-        )
+/// Awaits `fut` on behalf of a background watcher that must not outlive `owner`.
+/// Returns `true` if `fut` completed, or `false` once `owner` is gone (its `Drop`
+/// must notify `shutdown`).
+///
+/// The watcher may first run after `owner` has already dropped, when the
+/// notification has come and gone. Registering the listener and only then
+/// checking `owner` covers both orderings.
+pub(crate) async fn unless_dropped<T>(fut: impl Future, shutdown: &Event, owner: &Weak<T>) -> bool {
+    let dropped = shutdown.listen();
+    // ordering: pairs with the full fence in `Event::notify`, so either this load
+    // sees the strong count at zero or the notify sees the listener.
+    fence(Ordering::SeqCst);
+    if owner.strong_count() == 0 {
+        return false;
     }
+    matches!(select(pin!(fut), dropped).await, Either::Left(_))
 }
 
 /// Cancels `token` when dropped, unless disarmed with [`std::mem::forget`].

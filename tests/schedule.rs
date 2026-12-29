@@ -27,7 +27,7 @@ async fn submit_after_runs_after_delay() {
 #[tokio::test(start_paused = true)]
 async fn submit_at_past_instant_runs_promptly() {
     let pool = Pool::builder().max_concurrency(2).build();
-    let past = Instant::now() - Duration::from_secs(5);
+    let past = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
     let handle = pool.submit_at(past, || async { 7 });
     assert_eq!(handle.await.unwrap(), 7);
 }

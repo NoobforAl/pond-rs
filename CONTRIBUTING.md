@@ -1,4 +1,4 @@
-# Contributing to pond-rs
+# Contributing to pond-pool
 
 Thanks for your interest in improving pond! This guide covers the local workflow,
 project conventions, and a few decisions worth knowing before you open a PR.
@@ -79,19 +79,16 @@ pool overhead is measurable.
 
 ## MSRV
 
-The minimum supported Rust version is **1.75** for the default features
-(`rust-version` in `Cargo.toml`, also pinned in `clippy.toml`). The optional
-`runtime-smol` and `runtime-async-std` features need **1.85**, because of their
-dependencies (`async-global-executor`, `async-lock`). CI builds both. Bumping the
-MSRV is a notable change — call it out in the PR and `CHANGELOG.md`.
-
-On Rust older than 1.85, `tokio` must be pinned below 1.54, which raised its own
-minimum: `cargo update -p tokio --precise 1.53.1`. The MSRV job does the same.
+The minimum supported Rust version is **1.85** for every feature (`rust-version` in
+`Cargo.toml`, also set in `clippy.toml` and the MSRV job in CI). It is the oldest
+version current Tokio and the smol/async-std dependencies support. Bumping it is a
+notable change — call it out in the PR and `CHANGELOG.md`.
 
 ## Pull requests
 
 1. `make all` passes (fmt, clippy with `-D warnings`, tests).
 2. `cargo doc --no-deps` is warning-free (CI builds docs with `-D warnings`).
-3. New public items have doc comments (`missing_docs` is a warning, denied in CI).
+3. New public items have doc comments and a `Debug` impl (`missing_docs` and
+   `missing_debug_implementations` are warnings, denied in CI).
 4. Update `CHANGELOG.md` under `[Unreleased]`.
 5. No `unsafe` — the crate sets `unsafe_code = "forbid"`.

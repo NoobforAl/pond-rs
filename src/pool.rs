@@ -1,19 +1,20 @@
 //! The async worker [`Pool`].
 
 use std::any::Any;
+use std::fmt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::pin::Pin;
+use std::pin::{pin, Pin};
 use std::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use event_listener::{Event, IntoNotification};
-use futures::channel::oneshot;
-use futures::future::BoxFuture;
+use futures::future::{select, BoxFuture, Either};
 use futures::FutureExt;
 
-use crate::cancel::CancelToken;
+use crate::cancel::{unless_dropped, CancelToken};
 use crate::context::TaskContext;
 use crate::error::{panic_message, Error, Result};
 use crate::group::{GroupBuilder, ResultTaskGroup, TryGroupBuilder, TryTaskGroup};
@@ -21,6 +22,7 @@ use crate::limiter::Limiter;
 use crate::metrics::Metrics;
 use crate::options::PoolBuilder;
 use crate::runtime::Spawner;
+use crate::slot::{self, is_aborted, unless_aborted};
 use crate::submit::TaskSink;
 use crate::subpool::{Subpool, SubpoolBuilder};
 
@@ -45,6 +47,18 @@ impl<S: Spawner> Clone for Pool<S> {
         Self {
             inner: self.inner.clone(),
         }
+    }
+}
+
+impl<S: Spawner> fmt::Debug for Pool<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pool")
+            .field("name", &self.name())
+            .field("max_concurrency", &self.max_concurrency())
+            .field("running", &self.inner.metrics.running())
+            .field("queued", &self.inner.metrics.waiting())
+            .field("stopped", &self.is_stopped())
+            .finish_non_exhaustive()
     }
 }
 
@@ -150,13 +164,11 @@ impl<S: Spawner> Pool<S> {
         let cancel = inner.cancel.clone();
         let shutdown = inner.shutdown.clone();
         inner.spawner.spawn(Box::pin(async move {
-            if !cancel.cancelled_unless_dropped(&shutdown, &weak).await {
+            if !unless_dropped(cancel.cancelled(), &shutdown, &weak).await {
                 return; // pool dropped: nothing to clean up, `Inner` is gone
             }
             if let Some(inner) = weak.upgrade() {
-                // ordering: `Relaxed` — `closed` is an independent stop flag; the
-                // limiter and event notifications below do the synchronizing.
-                inner.closed.store(true, Ordering::Relaxed);
+                inner.closed.store(true, Ordering::SeqCst);
                 inner.limiter.close();
                 inner.slot.notify(usize::MAX);
                 inner.stopped.notify(usize::MAX);
@@ -164,12 +176,19 @@ impl<S: Spawner> Pool<S> {
             }
         }));
 
-        // Bridge external cancellation sources into the pool's cancel token.
-        if let Some(fut) = cancel_when {
-            inner.cancel.cancel_on(&inner.spawner, fut);
-        }
-        if let Some(dur) = deadline {
-            inner.cancel.cancel_after(&inner.spawner, dur);
+        // Bridge external cancellation sources into the pool's cancel token. Like
+        // the watcher above, these end with the pool: a source that never fires, or
+        // a far-off deadline, must not leave a task behind for good.
+        let deadline = deadline.map(|dur| inner.spawner.sleep(dur));
+        for source in cancel_when.into_iter().chain(deadline) {
+            let weak = Arc::downgrade(&inner);
+            let cancel = inner.cancel.clone();
+            let shutdown = inner.shutdown.clone();
+            inner.spawner.spawn(Box::pin(async move {
+                if unless_dropped(source, &shutdown, &weak).await {
+                    cancel.cancel();
+                }
+            }));
         }
 
         Pool { inner }
@@ -177,6 +196,7 @@ impl<S: Spawner> Pool<S> {
 
     /// The pool's configured name, if any (set via
     /// [`PoolBuilder::pool_name`](crate::PoolBuilder::pool_name)).
+    #[must_use]
     pub fn name(&self) -> Option<&str> {
         self.inner.name.as_deref()
     }
@@ -193,23 +213,39 @@ impl<S: Spawner> Pool<S> {
         Fut: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
+        self.try_submit(task)
+            .unwrap_or_else(|e| TaskHandle::resolved(Err(e)))
+    }
+
+    /// Submits a task that may run for at most `timeout`, returning a handle.
+    ///
+    /// The clock starts when the task starts running, so time spent queued doesn't
+    /// count. A task that runs out of time is dropped at its current `.await` and
+    /// its handle resolves with [`Error::TimedOut`]. A task that never yields can't
+    /// be interrupted.
+    ///
+    /// ```
+    /// # #[tokio::main]
+    /// # async fn main() {
+    /// use std::time::Duration;
+    /// use pond::{Error, Pool};
+    ///
+    /// let pool = Pool::builder().max_concurrency(2).build();
+    /// let stuck = pool.submit_with_timeout(Duration::from_millis(10), || {
+    ///     std::future::pending::<()>()
+    /// });
+    /// assert_eq!(stuck.await, Err(Error::TimedOut));
+    /// # }
+    /// ```
+    pub fn submit_with_timeout<F, Fut, T>(&self, timeout: Duration, task: F) -> TaskHandle<T>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
         self.inner.metrics.inc_submitted();
-
-        if self.is_stopped() {
-            return TaskHandle::resolved(Err(self.stop_error()));
-        }
-
-        // Bounded queues reject when full (submit never blocks, so a full queue
-        // can only reject — never grow past its capacity). Unbounded queues
-        // (`capacity == usize::MAX`) always admit.
-        if !self.inner.try_admit() {
-            self.inner.metrics.inc_dropped();
-            return TaskHandle::resolved(Err(Error::QueueFull));
-        }
-
-        let (tx, rx) = oneshot::channel();
-        self.spawn_task(task, Some(tx));
-        TaskHandle::new(rx)
+        self.try_spawn(with_timeout(self.inner.spawner.clone(), timeout, task))
+            .unwrap_or_else(|e| TaskHandle::resolved(Err(e)))
     }
 
     /// Submits a task fire-and-forget, without creating a result channel.
@@ -225,15 +261,11 @@ impl<S: Spawner> Pool<S> {
         T: Send + 'static,
     {
         self.inner.metrics.inc_submitted();
-
-        if self.is_stopped() {
-            return;
+        match self.admit() {
+            Ok(()) => self.spawn_task(move || task().map(Ok), None),
+            Err(Error::QueueFull) => self.inner.metrics.inc_dropped(),
+            Err(_) => {}
         }
-        if !self.inner.try_admit() {
-            self.inner.metrics.inc_dropped();
-            return;
-        }
-        self.spawn_task(task, None);
     }
 
     /// Submits a task that receives a [`TaskContext`], returning a handle.
@@ -280,8 +312,12 @@ impl<S: Spawner> Pool<S> {
 
     /// The runtime's sleep future for `dur`. Used by the scheduling helpers in
     /// `schedule.rs` (a sibling module that can't reach the private spawner).
-    pub(crate) fn sleep(&self, dur: std::time::Duration) -> BoxFuture<'static, ()> {
+    pub(crate) fn sleep(&self, dur: Duration) -> BoxFuture<'static, ()> {
         self.inner.spawner.sleep(dur)
+    }
+
+    pub(crate) fn spawner(&self) -> &S {
+        &self.inner.spawner
     }
 
     /// Like [`spawn_detached`](Self::spawn_detached), without boxing the future.
@@ -313,11 +349,54 @@ impl<S: Spawner> Pool<S> {
     /// this pool drains it too. Fails if the pool is already stopped. Each `Ok`
     /// must be paired with [`release_reservation`](Self::release_reservation).
     pub(crate) fn try_reserve(&self) -> Result<()> {
+        self.inner.inc_outstanding();
+        // Checked after counting; see `admit`.
+        if self.is_stopped() {
+            self.inner.dispatch_done();
+            return Err(self.stop_error());
+        }
+        Ok(())
+    }
+
+    /// Admits one task: takes its queue place and counts it as outstanding. Each
+    /// `Ok` must be followed by [`spawn_task`](Self::spawn_task).
+    ///
+    /// The task is counted *before* the stop flag is checked, and `stop` sets the
+    /// flag before it reads the count (all `SeqCst`). So either this sees the stop
+    /// and backs out, or `stop_and_wait` sees the task and waits for it; nothing
+    /// can slip through and run after `stop_and_wait` has returned.
+    fn admit(&self) -> Result<()> {
         if self.is_stopped() {
             return Err(self.stop_error());
         }
-        self.inner.inc_outstanding();
+        if !self.inner.try_admit() {
+            return Err(Error::QueueFull);
+        }
+        if self.is_stopped() {
+            self.inner.metrics.dec_waiting();
+            self.inner.slot.notify(1usize.additional());
+            self.inner.dispatch_done();
+            return Err(self.stop_error());
+        }
         Ok(())
+    }
+
+    /// Admits and spawns a task whose future yields the handle's whole result.
+    fn try_spawn<F, Fut, T>(&self, task: F) -> Result<TaskHandle<T>>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        if let Err(e) = self.admit() {
+            if e == Error::QueueFull {
+                self.inner.metrics.inc_dropped();
+            }
+            return Err(e);
+        }
+        let (tx, rx) = slot::channel();
+        self.spawn_task(task, Some(tx));
+        Ok(TaskHandle::new(rx))
     }
 
     pub(crate) fn release_reservation(&self) {
@@ -351,7 +430,8 @@ impl<S: Spawner> Pool<S> {
             }
             listener.await;
         }
-        run_task(TaskGuard::new(self.inner.clone()), task, None).await;
+        let guard = TaskGuard::new(self.inner.clone());
+        run_task(guard, move || task().map(Ok), None::<slot::Sender<T>>).await;
     }
 
     /// Submits a task, rejecting immediately if the pool is stopped or its
@@ -359,6 +439,10 @@ impl<S: Spawner> Pool<S> {
     ///
     /// Unlike [`submit`](Self::submit), the error is returned directly rather
     /// than surfaced through the handle.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::QueueFull`], or the reason the pool stopped.
     pub fn try_submit<F, Fut, T>(&self, task: F) -> Result<TaskHandle<T>>
     where
         F: FnOnce() -> Fut + Send + 'static,
@@ -366,18 +450,7 @@ impl<S: Spawner> Pool<S> {
         T: Send + 'static,
     {
         self.inner.metrics.inc_submitted();
-
-        if self.is_stopped() {
-            return Err(self.stop_error());
-        }
-        if !self.inner.try_admit() {
-            self.inner.metrics.inc_dropped();
-            return Err(Error::QueueFull);
-        }
-
-        let (tx, rx) = oneshot::channel();
-        self.spawn_task(task, Some(tx));
-        Ok(TaskHandle::new(rx))
+        self.try_spawn(move || task().map(Ok))
     }
 
     /// Submits a task, awaiting until a queue slot is available (true async
@@ -396,35 +469,33 @@ impl<S: Spawner> Pool<S> {
         // reservation (not a bare capacity read) is what makes this real
         // backpressure even under many concurrent producers.
         loop {
-            if self.is_stopped() {
-                return TaskHandle::resolved(Err(self.stop_error()));
-            }
-            if self.inner.try_admit() {
-                break;
+            match self.admit() {
+                Ok(()) => break,
+                Err(Error::QueueFull) => {}
+                Err(e) => return TaskHandle::resolved(Err(e)),
             }
             let listener = self.inner.slot.listen();
-            if self.inner.try_admit() {
-                break;
-            }
-            if self.is_stopped() {
-                return TaskHandle::resolved(Err(self.stop_error()));
+            match self.admit() {
+                Ok(()) => break,
+                Err(Error::QueueFull) => {}
+                Err(e) => return TaskHandle::resolved(Err(e)),
             }
             listener.await;
         }
 
-        let (tx, rx) = oneshot::channel();
-        self.spawn_task(task, Some(tx));
+        let (tx, rx) = slot::channel();
+        self.spawn_task(move || task().map(Ok), Some(tx));
         TaskHandle::new(rx)
     }
 
-    fn spawn_task<F, Fut, T>(&self, task: F, tx: Option<oneshot::Sender<Result<T>>>)
+    fn spawn_task<F, Fut, T>(&self, task: F, tx: Option<slot::Sender<T>>)
     where
         F: FnOnce() -> Fut + Send + 'static,
-        Fut: Future<Output = T> + Send + 'static,
+        Fut: Future<Output = Result<T>> + Send + 'static,
         T: Send + 'static,
     {
         // The queued metric and the outstanding (idle) counter were already
-        // bumped by the caller's admission step (`try_admit`). `tx` is `None`
+        // bumped by the caller's admission step (`admit`). `tx` is `None`
         // for fire-and-forget tasks, which skip the result channel entirely.
         //
         // The guard exists before the future does, so even a future the runtime
@@ -441,10 +512,10 @@ impl<S: Spawner> Pool<S> {
     /// completes once all queued and running tasks have finished.
     ///
     /// Already-queued tasks are still run to completion (graceful drain).
+    #[must_use]
     pub fn stop(&self) -> StopHandle {
-        // ordering: `Relaxed` — a plain stop flag; draining waits on the `idle`
-        // event, which carries its own synchronization.
-        self.inner.closed.store(true, Ordering::Relaxed);
+        // ordering: `SeqCst`, set before `wait_idle` reads the count; see `admit`.
+        self.inner.closed.store(true, Ordering::SeqCst);
         self.inner.slot.notify(usize::MAX);
         self.inner.stopped.notify(usize::MAX);
         let inner = self.inner.clone();
@@ -454,6 +525,9 @@ impl<S: Spawner> Pool<S> {
     }
 
     /// Stops the pool and waits for all tasks to finish.
+    ///
+    /// Don't await this from one of the pool's own tasks: that task would be
+    /// waiting for itself. Call [`stop`](Self::stop) there and drop the result.
     pub async fn stop_and_wait(&self) {
         self.stop().await;
     }
@@ -465,16 +539,17 @@ impl<S: Spawner> Pool<S> {
     }
 
     /// Returns the [`CancelToken`] driving this pool's cancellation.
+    #[must_use]
     pub fn cancel_token(&self) -> CancelToken {
         self.inner.cancel.clone()
     }
 
     /// Returns `true` if the pool has been stopped or cancelled.
     #[inline]
+    #[must_use]
     pub fn is_stopped(&self) -> bool {
-        // ordering: `Relaxed` for the stop flag; `is_cancelled` does its own
-        // `Acquire` load to pick up the cancellation cause.
-        self.inner.closed.load(Ordering::Relaxed) || self.inner.cancel.is_cancelled()
+        // ordering: `SeqCst` for the stop flag; see `admit`.
+        self.inner.closed.load(Ordering::SeqCst) || self.inner.cancel.is_cancelled()
     }
 
     pub(crate) fn stop_error(&self) -> Error {
@@ -508,6 +583,7 @@ impl<S: Spawner> Pool<S> {
     // --- Concurrency config ---------------------------------------------------
 
     /// The configured maximum concurrency (`0` == unbounded).
+    #[must_use]
     pub fn max_concurrency(&self) -> usize {
         self.inner.limiter.limit()
     }
@@ -515,6 +591,7 @@ impl<S: Spawner> Pool<S> {
     // --- Groups & subpools --------------------------------------------------
 
     /// Creates a [`ResultTaskGroup`] whose tasks return `T`.
+    #[must_use]
     pub fn group<T: Send + 'static>(&self) -> ResultTaskGroup<Pool<S>, T> {
         ResultTaskGroup::new(self.clone())
     }
@@ -522,6 +599,7 @@ impl<S: Spawner> Pool<S> {
     /// Creates a [`TryTaskGroup`] of fallible tasks returning `Result<T, E>`.
     ///
     /// The first failing task cancels the remaining queued tasks.
+    #[must_use]
     pub fn try_group<T: Send + 'static, E: Send + 'static>(&self) -> TryTaskGroup<Pool<S>, T, E> {
         TryTaskGroup::new(self.clone())
     }
@@ -555,6 +633,7 @@ impl<S: Spawner> Pool<S> {
     /// # Panics
     ///
     /// Panics if `max_concurrency` exceeds this pool's bound (when bounded).
+    #[must_use]
     pub fn subpool(&self, max_concurrency: usize) -> Subpool<S> {
         Subpool::new(self.clone(), max_concurrency)
     }
@@ -564,7 +643,8 @@ impl<S: Spawner> Inner<S> {
     /// Records an admitted task (queued, not yet terminal).
     #[inline]
     fn inc_outstanding(&self) {
-        self.outstanding.fetch_add(1, Ordering::Relaxed);
+        // ordering: `SeqCst`; see `Pool::admit`.
+        self.outstanding.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Atomically admits a task only if the bounded queue or a free worker has
@@ -588,13 +668,15 @@ impl<S: Spawner> Inner<S> {
     /// last one. Called exactly once per admitted task.
     #[inline]
     fn dispatch_done(&self) {
-        if self.outstanding.fetch_sub(1, Ordering::Relaxed) == 1 {
+        // ordering: at least `Release`, paired with the load in `is_idle`, so
+        // whatever a task wrote is visible once `stop_and_wait` returns.
+        if self.outstanding.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.idle.notify(usize::MAX);
         }
     }
 
     fn is_idle(&self) -> bool {
-        self.outstanding.load(Ordering::Relaxed) == 0
+        self.outstanding.load(Ordering::SeqCst) == 0
     }
 
     async fn wait_idle(&self) {
@@ -624,20 +706,22 @@ impl<S: Spawner> Drop for Inner<S> {
 }
 
 /// The worker body of one admitted task.
-async fn run_task<S, F, Fut, T>(
-    mut guard: TaskGuard<S>,
-    task: F,
-    mut tx: Option<oneshot::Sender<Result<T>>>,
-) where
+async fn run_task<S, F, Fut, T>(mut guard: TaskGuard<S>, task: F, mut tx: Option<slot::Sender<T>>)
+where
     S: Spawner,
     F: FnOnce() -> Fut + Send,
-    Fut: Future<Output = T> + Send,
+    Fut: Future<Output = Result<T>> + Send,
     T: Send + 'static,
 {
-    // `None` means the pool was cancelled; the check below disposes of the task.
-    // Declared after `guard`, so the permit is back before the guard reports the
-    // task finished.
-    let _permit = guard.inner.limiter.acquire().await;
+    // `None` means the pool was cancelled or the handle aborted; the checks below
+    // dispose of the task. Declared after `guard`, so the permit is back before the
+    // guard reports the task finished.
+    let _permit = unless_aborted(
+        tx.as_ref().map(slot::Sender::slot),
+        guard.inner.limiter.acquire(),
+    )
+    .await
+    .flatten();
 
     guard.queued = false;
     guard.inner.metrics.dec_waiting();
@@ -646,9 +730,12 @@ async fn run_task<S, F, Fut, T>(
     // Cancelled tasks are disposed without running.
     if guard.inner.cancel.is_cancelled() {
         if let Some(tx) = tx.take() {
-            let _ = tx.send(Err(guard.inner.cancel.cause().unwrap_or(Error::Canceled)));
+            tx.send(Err(guard.inner.cancel.cause().unwrap_or(Error::Canceled)));
         }
         return;
+    }
+    if is_aborted(tx.as_ref().map(slot::Sender::slot)) {
+        return; // dropping `tx` resolves the handle with `Canceled`
     }
 
     guard.running = true;
@@ -658,30 +745,51 @@ async fn run_task<S, F, Fut, T>(
     // the closure's synchronous part, before it returns its future.
     let run = async move { task().await };
 
-    if guard.inner.panic_recovery {
-        match AssertUnwindSafe(run).catch_unwind().await {
-            Ok(value) => {
-                guard.inner.metrics.inc_successful();
-                if let Some(tx) = tx.take() {
-                    let _ = tx.send(Ok(value));
-                }
-            }
-            Err(payload) => {
-                guard.inner.metrics.inc_failed();
-                if let Some(tx) = tx.take() {
-                    let _ = tx.send(Err(Error::Panicked(panic_message(payload))));
-                }
-            }
-        }
+    // `unless_aborted` has dropped the task's future by the time it returns, so
+    // its destructors have run before the handle resolves.
+    let slot = tx.as_ref().map(slot::Sender::slot);
+    let outcome = if guard.inner.panic_recovery {
+        unless_aborted(slot, AssertUnwindSafe(run).catch_unwind())
+            .await
+            .map(|caught| caught.unwrap_or_else(|p| Err(Error::Panicked(panic_message(&*p)))))
     } else {
         // No recovery: a panic here propagates on the worker task and the
         // handle's sender drops, so an awaiter observes `Canceled`. The guard
         // still settles the counters during unwinding.
-        let value = run.await;
-        guard.inner.metrics.inc_successful();
-        if let Some(tx) = tx.take() {
-            let _ = tx.send(Ok(value));
-        }
+        unless_aborted(slot, run).await
+    };
+
+    match &outcome {
+        Some(Ok(_)) => guard.inner.metrics.inc_successful(),
+        Some(Err(_)) => guard.inner.metrics.inc_failed(),
+        None => guard.inner.metrics.inc_canceled(),
+    }
+    if let Some(tx) = tx.take() {
+        tx.send(outcome.unwrap_or(Err(Error::Canceled)));
+    }
+}
+
+/// Wraps `task` so that it gives up with [`Error::TimedOut`] after `timeout`,
+/// measured from when it starts running.
+pub(crate) fn with_timeout<S, F, Fut, T>(
+    spawner: S,
+    timeout: Duration,
+    task: F,
+) -> impl FnOnce() -> BoxFuture<'static, Result<T>> + Send + 'static
+where
+    S: Spawner,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    move || {
+        Box::pin(async move {
+            let sleep = spawner.sleep(timeout);
+            match select(pin!(task()), sleep).await {
+                Either::Left((value, _)) => Ok(value),
+                Either::Right(_) => Err(Error::TimedOut),
+            }
+        })
     }
 }
 
@@ -726,26 +834,27 @@ impl<S: Spawner> Drop for TaskGuard<S> {
 
 /// A handle to a submitted task. Awaiting it yields the task's result.
 ///
-/// Dropping the handle does **not** cancel the task; it simply discards the result.
+/// Dropping the handle does **not** cancel the task; it simply discards the
+/// result. Use [`abort`](Self::abort) to end the task early.
 pub struct TaskHandle<T> {
     state: HandleState<T>,
 }
 
-// Sound: nothing inside is structurally pinned — the oneshot receiver is `Unpin`
-// and the resolved slot is plain data — so the handle can always be moved out of
-// a `Pin` regardless of `T`.
+// Sound: nothing inside is structurally pinned — the receiver is `Unpin` and the
+// resolved slot is plain data — so the handle can always be moved out of a `Pin`
+// regardless of `T`.
 impl<T> Unpin for TaskHandle<T> {}
 
 enum HandleState<T> {
-    /// Waiting on the worker's oneshot.
-    Chan(oneshot::Receiver<Result<T>>),
+    /// Waiting on the worker.
+    Chan(slot::Receiver<T>),
     /// Already resolved at creation (e.g. a rejected submission). Stored
     /// inline, so a rejected `submit` allocates nothing.
     Done(Option<Result<T>>),
 }
 
 impl<T> TaskHandle<T> {
-    pub(crate) fn new(rx: oneshot::Receiver<Result<T>>) -> Self {
+    pub(crate) fn new(rx: slot::Receiver<T>) -> Self {
         Self {
             state: HandleState::Chan(rx),
         }
@@ -756,6 +865,47 @@ impl<T> TaskHandle<T> {
             state: HandleState::Done(Some(result)),
         }
     }
+
+    /// Returns `true` once the task has ended, however it ended. Awaiting the
+    /// handle then returns immediately.
+    pub fn is_finished(&self) -> bool {
+        match &self.state {
+            HandleState::Done(_) => true,
+            HandleState::Chan(rx) => rx.is_finished(),
+        }
+    }
+
+    /// Ends the task early; the handle then resolves with [`Error::Canceled`].
+    ///
+    /// A queued task never runs. A running one is dropped at its current `.await`,
+    /// so a task that never yields still runs to completion and keeps its result.
+    /// Does nothing if the task has already finished. The rest of the pool is
+    /// unaffected.
+    ///
+    /// ```
+    /// # #[tokio::main]
+    /// # async fn main() {
+    /// use pond::{Error, Pool};
+    ///
+    /// let pool = Pool::builder().max_concurrency(2).build();
+    /// let handle = pool.submit(std::future::pending::<()>);
+    /// handle.abort();
+    /// assert_eq!(handle.await, Err(Error::Canceled));
+    /// # }
+    /// ```
+    pub fn abort(&self) {
+        if let HandleState::Chan(rx) = &self.state {
+            rx.abort();
+        }
+    }
+}
+
+impl<T> fmt::Debug for TaskHandle<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TaskHandle")
+            .field("finished", &self.is_finished())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T> Future for TaskHandle<T> {
@@ -764,13 +914,11 @@ impl<T> Future for TaskHandle<T> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match &mut self.state {
             HandleState::Done(slot) => Poll::Ready(slot.take().unwrap_or(Err(Error::Canceled))),
-            HandleState::Chan(rx) => match Pin::new(rx).poll(cx) {
-                Poll::Ready(Ok(result)) => Poll::Ready(result),
-                // Sender dropped without sending: the task panicked without recovery
-                // (or the pool was torn down) — treat as cancellation.
-                Poll::Ready(Err(_)) => Poll::Ready(Err(Error::Canceled)),
-                Poll::Pending => Poll::Pending,
-            },
+            // An empty slot means the sender dropped without sending: the task
+            // panicked without recovery (or the pool was torn down).
+            HandleState::Chan(rx) => Pin::new(rx)
+                .poll(cx)
+                .map(|result| result.unwrap_or(Err(Error::Canceled))),
         }
     }
 }
@@ -783,6 +931,12 @@ pub struct StopHandle {
 impl StopHandle {
     pub(crate) fn new(fut: Pin<Box<dyn Future<Output = ()> + Send>>) -> Self {
         Self { fut }
+    }
+}
+
+impl fmt::Debug for StopHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StopHandle").finish_non_exhaustive()
     }
 }
 
@@ -828,9 +982,7 @@ mod tests {
         let mut handles = Vec::new();
         for i in 0..24 {
             handles.push(pool.submit(move || async move {
-                if i % 5 == 0 {
-                    panic!("boom");
-                }
+                assert!(i % 5 != 0, "boom");
                 i
             }));
         }

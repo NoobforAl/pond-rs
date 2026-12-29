@@ -20,14 +20,16 @@
 //! pool.stop_and_wait();
 //! ```
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 
 use crate::cancel::CancelToken;
 use crate::error::{panic_message, Error, Result};
@@ -41,12 +43,20 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 
 const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(60);
 
+thread_local! {
+    /// Which pool the current thread works for, as the address of its `Inner`
+    /// (`0` for none). The worker keeps that `Inner` alive, so it can't be reused.
+    static WORKS_FOR: Cell<usize> = const { Cell::new(0) };
+}
+
 enum Msg {
     Run(Job),
     Shutdown,
 }
 
 /// Builder for a blocking [`Pool`].
+#[derive(Debug)]
+#[must_use = "a builder does nothing until `build` is called"]
 pub struct PoolBuilder {
     max_concurrency: usize,
     min_concurrency: usize,
@@ -141,6 +151,7 @@ impl PoolBuilder {
     }
 
     /// Builds the pool, spawning its core worker threads.
+    #[must_use]
     pub fn build(self) -> Pool {
         Pool::new_inner(self)
     }
@@ -153,6 +164,19 @@ pub struct Pool {
     // Worker threads hold `inner` too, so its refcount can't tell when the user
     // has dropped the pool. Only `Pool` handles hold this.
     _owner: Arc<Owner>,
+}
+
+impl fmt::Debug for Pool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pool")
+            .field("min_concurrency", &self.min_concurrency())
+            .field("max_concurrency", &self.max_concurrency())
+            .field("live_workers", &self.live_workers())
+            .field("running", &self.inner.metrics.running())
+            .field("queued", &self.inner.metrics.waiting())
+            .field("stopped", &self.is_stopped())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Shuts the workers down when the last [`Pool`] handle drops.
@@ -173,6 +197,9 @@ struct Inner {
     // it exits (keep-alive retire *or* shutdown), so retired non-core threads no
     // longer accumulate dead `JoinHandle`s for the pool's lifetime.
     workers: Mutex<HashMap<ThreadId, JoinHandle<()>>>,
+    // Held for the whole of a join. The first joiner takes the handles out of
+    // `workers`, so a second one would find nothing there and return early.
+    joining: Mutex<()>,
     core_size: usize,
     max_size: usize,
     // Slot semaphore for a *bounded* pool: pre-filled with one token per worker
@@ -198,6 +225,7 @@ struct Inner {
 
 impl Pool {
     /// Creates a pool with the given number of worker threads.
+    #[must_use]
     pub fn new(max_concurrency: usize) -> Self {
         PoolBuilder::default()
             .max_concurrency(max_concurrency)
@@ -211,9 +239,7 @@ impl Pool {
 
     fn new_inner(b: PoolBuilder) -> Self {
         let max_size = if b.max_concurrency == 0 {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
+            std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get)
         } else {
             b.max_concurrency
         };
@@ -242,6 +268,7 @@ impl Pool {
             sender,
             receiver,
             workers: Mutex::new(HashMap::with_capacity(max_size)),
+            joining: Mutex::new(()),
             core_size,
             max_size,
             queue_slots,
@@ -277,9 +304,13 @@ impl Pool {
     /// Checked after enqueuing and against the queue depth, because a thread just
     /// handed a job still counts as idle until it wakes: "is anyone idle?" alone
     /// would leave a second job stuck behind it, with thread slots to spare.
+    ///
+    /// Must be called with `admission` held. Otherwise the pool could shut down
+    /// first, and the new thread would find no `Shutdown` message left for it and
+    /// keep `stop_and_wait` waiting until its keep-alive ran out.
     fn maybe_grow(&self) {
         let waiting = self.inner.metrics.waiting();
-        if waiting > self.inner.idle.load(Ordering::Relaxed) as u64 && !self.is_stopped() {
+        if waiting > self.inner.idle.load(Ordering::Relaxed) as u64 {
             // Under load, staying at the current size is fine if this fails.
             let _ = self.inner.spawn_worker(false);
         }
@@ -313,20 +344,17 @@ impl Pool {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
-        let rx = {
-            let _admission = self
-                .inner
-                .admission
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            if self.is_stopped() {
-                return Err(self.stop_error());
-            }
-            let (rx, job) = self.make_job(task, slot);
-            self.inner.metrics.inc_waiting();
-            let _ = self.inner.sender.send(Msg::Run(job));
-            rx
-        };
+        let _admission = self
+            .inner
+            .admission
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.is_stopped() {
+            return Err(self.stop_error());
+        }
+        let (rx, job) = self.make_job(task, slot);
+        self.inner.metrics.inc_waiting();
+        let _ = self.inner.sender.send(Msg::Run(job));
         self.maybe_grow();
         Ok(BlockingTaskHandle::chan(rx))
     }
@@ -357,6 +385,10 @@ impl Pool {
 
     /// Submits a task, returning an error immediately if the pool is stopped or
     /// its bounded queue is full (never blocks, regardless of `non_blocking`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::QueueFull`], or the reason the pool stopped.
     pub fn try_submit<F, T>(&self, task: F) -> Result<BlockingTaskHandle<T>>
     where
         F: FnOnce() -> T + Send + 'static,
@@ -383,14 +415,19 @@ impl Pool {
         let metrics = self.inner.metrics.clone();
         let recovery = self.inner.panic_recovery;
         let cancel = self.inner.cancel.clone();
+        let tx = ResultSender(tx);
 
         let job: Job = Box::new(move || {
+            // Locals drop in reverse order, so if the task unwinds, the slot is
+            // free before the handle resolves here too.
+            let tx = tx;
+            let slot = slot;
             metrics.dec_waiting();
             // A task cancelled before it runs is disposed without executing.
             if cancel.is_cancelled() {
                 metrics.inc_canceled();
                 drop(slot);
-                let _ = tx.send(Err(cancel.cause().unwrap_or(Error::Canceled)));
+                tx.send(Err(cancel.cause().unwrap_or(Error::Canceled)));
                 return;
             }
             metrics.inc_running();
@@ -404,7 +441,7 @@ impl Pool {
                     }
                     Err(payload) => {
                         metrics.inc_failed();
-                        Err(Error::Panicked(panic_message(payload)))
+                        Err(Error::Panicked(panic_message(&*payload)))
                     }
                 }
             } else {
@@ -416,7 +453,7 @@ impl Pool {
             // Free the slot before resolving, so whoever is waiting on this
             // handle can't then see a stale `QueueFull`.
             drop(slot);
-            let _ = tx.send(result);
+            tx.send(result);
         });
 
         (rx, job)
@@ -429,27 +466,41 @@ impl Pool {
     }
 
     /// Returns the [`CancelToken`] driving this pool's cancellation.
+    #[must_use]
     pub fn cancel_token(&self) -> CancelToken {
         self.inner.cancel.clone()
     }
 
     /// Creates a [`BlockingResultGroup`] whose tasks return `T`.
+    #[must_use]
     pub fn group<T: Send + 'static>(&self) -> BlockingResultGroup<T> {
         BlockingResultGroup::new(self.clone())
     }
 
     /// Creates a [`BlockingTryGroup`] of fallible tasks returning `Result<T, E>`.
+    #[must_use]
     pub fn try_group<T: Send + 'static, E: Send + 'static>(&self) -> BlockingTryGroup<T, E> {
         BlockingTryGroup::new(self.clone())
     }
 
     /// Stops the pool, waiting for all queued and running tasks to finish.
+    ///
+    /// Any number of threads may call this; each returns only once the pool has
+    /// drained. Called from one of the pool's own tasks, which can't wait for
+    /// itself, it only signals the stop and returns.
     pub fn stop_and_wait(&self) {
         self.inner.begin_shutdown();
-        self.join_workers();
+        if WORKS_FOR.get() != self.inner.id() {
+            self.join_workers();
+        }
     }
 
     fn join_workers(&self) {
+        let _joining = self
+            .inner
+            .joining
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         // Loop: a worker that panics while we join it starts a replacement to
         // finish the queue, so new handles can appear until the map stays empty.
         loop {
@@ -457,7 +508,11 @@ impl Pool {
             // removes its own entry as it exits, which needs this same lock, so
             // holding it across `join` would deadlock.
             let handles: Vec<JoinHandle<()>> = {
-                let mut workers = self.inner.workers.lock().unwrap();
+                let mut workers = self
+                    .inner
+                    .workers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 workers.drain().map(|(_, h)| h).collect()
             };
             if handles.is_empty() {
@@ -470,6 +525,7 @@ impl Pool {
     }
 
     /// Returns `true` if the pool has been stopped or cancelled.
+    #[must_use]
     pub fn is_stopped(&self) -> bool {
         self.inner.closed.load(Ordering::Relaxed) || self.inner.cancel.is_cancelled()
     }
@@ -483,22 +539,30 @@ impl Pool {
     }
 
     /// The maximum number of worker threads.
+    #[must_use]
     pub fn max_concurrency(&self) -> usize {
         self.inner.max_size
     }
 
     /// The number of core (always-alive) worker threads.
+    #[must_use]
     pub fn min_concurrency(&self) -> usize {
         self.inner.core_size
     }
 
     /// The number of worker threads currently alive.
+    #[must_use]
     pub fn live_workers(&self) -> usize {
         self.inner.live.load(Ordering::Relaxed)
     }
 }
 
 impl Inner {
+    /// Identifies this pool in [`WORKS_FOR`].
+    fn id(self: &Arc<Self>) -> usize {
+        Arc::as_ptr(self) as usize
+    }
+
     /// Stops accepting work and queues a shutdown signal for every possible live
     /// thread, behind any jobs already queued. Idempotent; doesn't wait.
     fn begin_shutdown(&self) {
@@ -562,6 +626,23 @@ impl Drop for SlotToken {
     }
 }
 
+/// Resolves the task's handle exactly once: with [`Error::Canceled`] if dropped
+/// without sending (the task panicked with recovery off, or never ran).
+struct ResultSender<T>(Sender<Result<T>>);
+
+impl<T> ResultSender<T> {
+    fn send(self, result: Result<T>) {
+        let _ = self.0.try_send(result);
+    }
+}
+
+impl<T> Drop for ResultSender<T> {
+    fn drop(&mut self) {
+        // The channel holds one result, so after `send` this is a no-op.
+        let _ = self.0.try_send(Err(Error::Canceled));
+    }
+}
+
 struct RunningGuard<'a>(&'a Metrics);
 
 impl Drop for RunningGuard<'_> {
@@ -599,10 +680,9 @@ impl Drop for WorkerExit {
 }
 
 fn worker_loop(inner: Arc<Inner>, core: bool) {
-    let _exit = WorkerExit {
-        inner: inner.clone(),
-        core,
-    };
+    WORKS_FOR.set(inner.id());
+    let exit = WorkerExit { inner, core };
+    let inner = &exit.inner;
     loop {
         inner.idle.fetch_add(1, Ordering::Relaxed);
         let msg = if core {
@@ -621,9 +701,9 @@ fn worker_loop(inner: Arc<Inner>, core: bool) {
             Err(RecvTimeoutError::Timeout) if inner.metrics.waiting() > 0 => {}
             // A non-core thread idle past keep-alive retires, same as any other
             // exit: drop out of the loop and let `WorkerExit` clean up.
-            Ok(Msg::Shutdown)
-            | Err(RecvTimeoutError::Timeout)
-            | Err(RecvTimeoutError::Disconnected) => break,
+            Ok(Msg::Shutdown) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                break
+            }
         }
     }
 }
@@ -636,8 +716,8 @@ pub struct BlockingTaskHandle<T> {
 enum HandleState<T> {
     /// Waiting on the worker's result channel.
     Chan(Receiver<Result<T>>),
-    /// Already resolved at creation (e.g. a rejected submission). Stored
-    /// inline, so a rejected `submit` allocates nothing.
+    /// Already resolved, e.g. a rejected submission (stored inline, so that
+    /// allocates nothing). `None` once `try_wait` or `wait_timeout` returned it.
     Done(Option<Result<T>>),
 }
 
@@ -655,11 +735,81 @@ impl<T> BlockingTaskHandle<T> {
     }
 
     /// Blocks until the task completes and returns its result.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the task has no result: it panicked, was cancelled, or was
+    /// never accepted.
     pub fn wait(self) -> Result<T> {
         match self.state {
             HandleState::Done(slot) => slot.unwrap_or(Err(Error::Canceled)),
             HandleState::Chan(rx) => rx.recv().unwrap_or(Err(Error::Canceled)),
         }
+    }
+
+    /// Returns `true` once the task has ended, however it ended.
+    /// [`wait`](Self::wait) then returns immediately.
+    pub fn is_finished(&self) -> bool {
+        match &self.state {
+            HandleState::Done(_) => true,
+            HandleState::Chan(rx) => !rx.is_empty(),
+        }
+    }
+
+    /// Returns the result if the task has finished, without blocking.
+    ///
+    /// The result is handed over once: after a `Some`, this returns `None` and
+    /// [`wait`](Self::wait) returns [`Error::Canceled`].
+    ///
+    /// ```
+    /// use pond::blocking::Pool;
+    ///
+    /// let pool = Pool::new(1);
+    /// let mut handle = pool.submit(|| 5);
+    /// let result = loop {
+    ///     if let Some(result) = handle.try_wait() {
+    ///         break result;
+    ///     }
+    ///     std::thread::yield_now(); // do something else meanwhile
+    /// };
+    /// assert_eq!(result, Ok(5));
+    /// ```
+    pub fn try_wait(&mut self) -> Option<Result<T>> {
+        let result = match &mut self.state {
+            HandleState::Done(slot) => return slot.take(),
+            HandleState::Chan(rx) => match rx.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => Err(Error::Canceled),
+            },
+        };
+        self.state = HandleState::Done(None);
+        Some(result)
+    }
+
+    /// Blocks for at most `timeout` and returns the result, or `None` if the task
+    /// is still going. The task isn't affected, so you can wait again.
+    ///
+    /// Like [`try_wait`](Self::try_wait), this hands the result over once.
+    pub fn wait_timeout(&mut self, timeout: Duration) -> Option<Result<T>> {
+        let result = match &mut self.state {
+            HandleState::Done(slot) => return slot.take(),
+            HandleState::Chan(rx) => match rx.recv_timeout(timeout) {
+                Ok(result) => result,
+                Err(RecvTimeoutError::Timeout) => return None,
+                Err(RecvTimeoutError::Disconnected) => Err(Error::Canceled),
+            },
+        };
+        self.state = HandleState::Done(None);
+        Some(result)
+    }
+}
+
+impl<T> fmt::Debug for BlockingTaskHandle<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlockingTaskHandle")
+            .field("finished", &self.is_finished())
+            .finish_non_exhaustive()
     }
 }
 

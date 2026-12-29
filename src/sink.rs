@@ -1,12 +1,11 @@
 //! A channel-agnostic sink interface for streaming values out of the pool.
 //!
 //! [`ResultSink`] is the "bring your own channel" interface: implement it for any
-//! sender you like and the pool will push task results (or metric snapshots) to
-//! it. An implementation for [`async_channel::Sender`] ships out of the box; for
+//! sender you like and the pool will push task results to it. An implementation for [`async_channel::Sender`] ships out of the box; for
 //! other channels (`tokio::sync::mpsc`, `crossbeam`, `std::sync::mpsc::SyncSender`,
 //! a closure, …) implement the one method yourself.
 
-/// A destination the pool can push values to (task results or metric snapshots).
+/// A destination the pool can push task results to.
 ///
 /// Implementors must be `Send + Sync + 'static` because the sink is shared across
 /// worker tasks. [`send`](ResultSink::send) is non-blocking and best-effort:

@@ -710,7 +710,7 @@ fn blocking_submit_released_by_stop_is_rejected_not_lost() {
     let p = pool.clone();
     let late = std::thread::spawn(move || p.submit(|| 1).wait());
     std::thread::sleep(SETTLE);
-    let p = pool.clone();
+    let p = pool;
     let stop = std::thread::spawn(move || p.stop_and_wait());
     std::thread::sleep(SETTLE);
     drop(release);
@@ -896,4 +896,205 @@ fn clones_keep_the_blocking_pool_alive() {
 async fn subpool_zero_inherits_the_parent_limit() {
     let pool = Pool::builder().max_concurrency(4).build();
     assert_eq!(pool.subpool(0).max_concurrency(), 4);
+}
+
+// --- stopping ----------------------------------------------------------------
+
+#[test]
+fn concurrent_blocking_stop_and_wait_both_wait_for_running_tasks() {
+    let pool = BlockingPool::new(1);
+    let done = Arc::new(AtomicBool::new(false));
+    let (started_tx, started_rx) = mpsc::channel();
+    let d = done.clone();
+    let _running = pool.submit(move || {
+        started_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        d.store(true, SeqCst);
+    });
+    started_rx.recv().unwrap();
+
+    let waiters: Vec<_> = (0..2)
+        .map(|i| {
+            let (pool, done) = (pool.clone(), done.clone());
+            std::thread::spawn(move || {
+                // Staggered, so the second caller arrives while the first joins.
+                std::thread::sleep(Duration::from_millis(i * 100));
+                pool.stop_and_wait();
+                done.load(SeqCst)
+            })
+        })
+        .collect();
+    for w in waiters {
+        assert!(w.join().unwrap(), "returned while a task was still running");
+    }
+}
+
+#[test]
+fn blocking_stop_and_wait_from_its_own_task_does_not_hang() {
+    let finished = with_watchdog(PATIENCE, || {
+        let pool = BlockingPool::new(2);
+        let p = pool.clone();
+        let result = pool.submit(move || {
+            p.stop_and_wait();
+            7
+        });
+        let result = result.wait();
+        pool.stop_and_wait();
+        result
+    });
+    assert_eq!(finished, Some(Ok(7)));
+}
+
+/// Races submits against a stop, over and over: `submitter` threads hammer the
+/// pool until it rejects them, so one is nearly always mid-submit when it stops.
+fn count_tasks_run_after_the_stop(on_subpool: bool) -> usize {
+    type Round = (Pool<pond::TokioSpawner>, Arc<AtomicBool>);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let in_runtime = rt.enter();
+    let late = Arc::new(AtomicUsize::new(0));
+
+    let submitters: Vec<_> = (0..3)
+        .map(|_| {
+            let (tx, rounds) = mpsc::channel::<(Round, Option<_>)>();
+            let late = late.clone();
+            let thread = std::thread::spawn(move || {
+                for ((pool, stopped), sub) in rounds {
+                    let sub: Option<pond::Subpool<pond::TokioSpawner>> = sub;
+                    loop {
+                        let (stopped, late) = (stopped.clone(), late.clone());
+                        let task = move || async move {
+                            if stopped.load(SeqCst) {
+                                late.fetch_add(1, SeqCst);
+                            }
+                        };
+                        let accepted = match &sub {
+                            Some(sub) => sub.try_submit(task).is_ok(),
+                            None => pool.try_submit(task).is_ok(),
+                        };
+                        if !accepted {
+                            break;
+                        }
+                    }
+                }
+            });
+            (tx, thread)
+        })
+        .collect();
+
+    let until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < until {
+        let pool = Pool::builder().build();
+        let sub = on_subpool.then(|| pool.subpool(0));
+        let stopped = Arc::new(AtomicBool::new(false));
+        for (tx, _) in &submitters {
+            tx.send(((pool.clone(), stopped.clone()), sub.clone()))
+                .unwrap();
+        }
+        std::thread::sleep(Duration::from_micros(50));
+        futures::executor::block_on(async {
+            match &sub {
+                Some(sub) => sub.stop_and_wait().await,
+                None => pool.stop_and_wait().await,
+            }
+        });
+        stopped.store(true, SeqCst);
+    }
+    for (tx, thread) in submitters {
+        drop(tx);
+        thread.join().unwrap();
+    }
+    drop(in_runtime);
+    drop(rt);
+    late.load(SeqCst)
+}
+
+#[test]
+fn no_task_runs_after_stop_and_wait_returns() {
+    assert_eq!(count_tasks_run_after_the_stop(false), 0);
+}
+
+#[test]
+fn no_subpool_task_runs_after_its_stop_and_wait_returns() {
+    assert_eq!(count_tasks_run_after_the_stop(true), 0);
+}
+
+// --- streaming groups --------------------------------------------------------
+
+#[tokio::test]
+async fn stream_group_wait_reports_a_panic() {
+    let pool = Pool::builder().max_concurrency(2).build();
+    let (tx, rx) = async_channel::unbounded();
+    let group = pool.group_builder::<u32>().result_channel(tx);
+    group.submit(|| async { 1 });
+    group.submit(|| async { panic!("boom") });
+    group.submit(|| async { 3 });
+    assert_eq!(group.wait().await, Err(Error::Panicked("boom".into())));
+    // One failure doesn't cost the other results.
+    let mut got = vec![rx.recv().await.unwrap(), rx.recv().await.unwrap()];
+    got.sort_unstable();
+    assert_eq!(got, [1, 3]);
+}
+
+#[tokio::test]
+async fn stream_group_wait_reports_cancellation() {
+    let pool = Pool::builder().max_concurrency(1).build();
+    let (tx, _rx) = async_channel::unbounded();
+    let group = pool.group_builder::<u32>().result_channel(tx);
+    group.submit(|| async { 1 });
+    group.cancel();
+    assert_eq!(group.wait().await, Err(Error::Canceled));
+}
+
+#[tokio::test]
+async fn stream_group_wait_reports_rejected_tasks() {
+    let pool = Pool::builder().max_concurrency(1).build();
+    let (tx, _rx) = async_channel::unbounded();
+    let group = pool.group_builder::<u32>().result_channel(tx);
+    pool.stop_and_wait().await;
+    group.submit(|| async { 1 });
+    assert_eq!(group.wait().await, Err(Error::PoolStopped));
+}
+
+// --- background watchers -----------------------------------------------------
+
+#[tokio::test]
+async fn dropping_the_pool_ends_its_deadline_and_cancel_watchers() {
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let before = metrics.num_alive_tasks();
+    let pool = Pool::builder()
+        .deadline(Duration::from_secs(3600))
+        .cancel_when(std::future::pending::<()>())
+        .build();
+    pool.submit(|| async {}).await.unwrap();
+    drop(pool);
+    assert!(
+        eventually_async(|| metrics.num_alive_tasks() == before).await,
+        "watchers outlived the pool"
+    );
+}
+
+// --- scheduling --------------------------------------------------------------
+
+#[tokio::test]
+async fn submit_n_factory_panic_lands_on_that_handle() {
+    let pool = Pool::builder().max_concurrency(2).build();
+    let handles = pool.submit_n(3, |i| {
+        assert!(i != 1, "bad copy");
+        async move { i }
+    });
+    let results = pond::join_all(handles).await;
+    assert_eq!(results[0], Ok(0));
+    assert_eq!(results[1], Err(Error::Panicked("bad copy".into())));
+    assert_eq!(results[2], Ok(2));
+}
+
+#[tokio::test]
+#[should_panic(expected = "interval must be non-zero")]
+async fn schedule_every_rejects_a_zero_interval() {
+    let pool = Pool::builder().build();
+    pool.schedule_every(Duration::ZERO, || async {});
 }

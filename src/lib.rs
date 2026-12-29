@@ -58,13 +58,18 @@
 //!   watcher holds only a `Weak` reference to the pool's shared state, so
 //!   **dropping the last [`Pool`] handle frees it and stops the watcher** even
 //!   if you never call `stop`/`cancel`.
-//! * **Internal counters are independent atomics.** Because no counter publishes
-//!   other memory, `Relaxed` ordering is correct and cheapest.
+//! * **Only one counter synchronizes.** The metric counters are independent
+//!   tallies, so they are `Relaxed`. The count of outstanding tasks and the stop flag
+//!   are `SeqCst`, because `stop_and_wait` and a racing submit must agree on whether
+//!   the task got in.
 //!
 //! The async [`Pool`] never assumes Tokio: every runtime touchpoint goes through
 //! the [`Spawner`] trait, so the same logic runs on Tokio, smol, or async-std.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
+// Library code must not panic by accident. Set here rather than in `Cargo.toml`, so
+// that integration tests, benches and examples can unwrap freely.
+#![warn(clippy::unwrap_used)]
 
 mod cancel;
 mod context;
@@ -95,6 +100,7 @@ mod pool;
 mod result_pool;
 mod schedule;
 mod sink;
+mod slot;
 mod submit;
 mod subpool;
 pub use crate::group::{
@@ -104,7 +110,7 @@ pub use crate::join::join_all;
 pub use crate::options::{PoolBuilder, PoolConfig, QueueSize};
 pub use crate::pool::{Pool, StopHandle, TaskHandle};
 pub use crate::result_pool::ResultPool;
-pub use crate::schedule::{Job, RetryPolicy, ScheduledTask};
+pub use crate::schedule::{Job, Overlap, RetryPolicy, ScheduledTask};
 pub use crate::sink::ResultSink;
 pub use crate::submit::TaskSink;
 pub use crate::subpool::{Subpool, SubpoolBuilder};
@@ -114,8 +120,8 @@ pub use crate::subpool::{Subpool, SubpoolBuilder};
 mod default;
 #[cfg(feature = "runtime-tokio")]
 pub use crate::default::{
-    default_pool, group, schedule_every, submit, submit_after, submit_at, submit_n,
-    submit_with_retry, subpool, try_group,
+    default_pool, group, schedule_every, schedule_every_with, submit, submit_after, submit_at,
+    submit_n, submit_with_retry, submit_with_timeout, subpool, try_group,
 };
 
 // Synchronous, thread-based pool.
